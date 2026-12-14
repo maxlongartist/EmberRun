@@ -1,38 +1,54 @@
-"""Convert SmolLM2-135M-Instruct BF16 safetensors to EmberRun row Q8."""
-import json
+"""Pack SmolLM2 into EmberRun Q8 or Q4."""
+
+import argparse
+import tempfile
 from pathlib import Path
+
 import numpy as np
 
-root = Path('weights')
-src = root / 'model.safetensors'
-with src.open('rb') as f:
-    size = int.from_bytes(f.read(8), 'little')
-    meta = json.loads(f.read(size))
+from formats import rows
 
-def emit(name, shape):
-    info = meta['model.' + name + '.weight']
-    if info['dtype'] != 'BF16' or tuple(info['shape']) != shape:
-        raise ValueError(name)
-    data = np.memmap(src, '<u2', 'r', offset=8+size+info['data_offsets'][0], shape=shape)
-    for start in range(0, len(data), 512):
-        x = (data[start:start+512].astype('<u4') << 16).view('<f4')
-        if x.ndim == 1:
-            x.tofile(out)
-        else:
-            scales = np.maximum(np.abs(x).max(axis=1, keepdims=True)/127, 1e-30)
-            q = np.rint(x/scales).astype('i1')
-            np.concatenate([scales.view('u1'), q.view('u1')], axis=1).tofile(out)
 
-with (root/'model.tmp').open('wb') as out:
-    out.write(b'EMBER001')
-    emit('embed_tokens', (49152,576))
-    for i in range(30):
-        p = f'layers.{i}.'
-        emit(p+'input_layernorm', (576,))
-        for k,d in zip('qkvo', [576,192,192,576]):
-            emit(p+'self_attn.'+k+'_proj', (d,576))
-        emit(p+'post_attention_layernorm', (576,))
-        for k in ('gate','up','down'):
-            emit(p+'mlp.'+k+'_proj', (576,1536) if k=='down' else (1536,576))
-    emit('norm',(576,))
-(root/'model.tmp').replace(root/'model.q8')
+def pack(source, target, quant):
+    if quant not in ("q4", "q8"):
+        raise ValueError(quant)
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+        temp = Path(out.name)
+    try:
+        with temp.open("wb") as out:
+            out.write(b"EMBER004" if quant == "q4" else b"EMBER001")
+            for x in rows(source):
+                if not np.isfinite(x).all():
+                    raise ValueError("Non-finite tensor")
+                if x.ndim == 1:
+                    x.tofile(out)
+                elif quant == "q4":
+                    blocks = x.reshape(-1, 32)
+                    scales = np.maximum(
+                        np.abs(blocks).max(axis=1, keepdims=True) / 7, 1e-30
+                    )
+                    codes = (8 + np.rint(blocks / scales)).astype("u1")
+                    packed = codes[:, :16] | (codes[:, 16:] << 4)
+                    np.concatenate([scales.view("u1"), packed], axis=1).tofile(out)
+                else:
+                    scales = np.maximum(
+                        np.abs(x).max(axis=1, keepdims=True) / 127, 1e-30
+                    )
+                    q = np.rint(x / scales).astype("i1")
+                    np.concatenate([scales.view("u1"), q.view("u1")], axis=1).tofile(
+                        out
+                    )
+
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--quant", choices=["q8", "q4"], default="q8")
+    parser.add_argument("--source", type=Path, default=Path("weights"))
+    a = parser.parse_args()
+    pack(a.source, Path("weights") / f"model.{a.quant}", a.quant)

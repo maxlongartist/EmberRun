@@ -1,0 +1,3 @@
+2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  weights/test.gguf
+5da91905efdfde905f566d76d4031e6ca7c4cb2a01dc4e3812a70b855188fc73  weights/mlx/config.json
+ec569c771e56424636be99625aba9031abc525a68a5f4ab16d678eca96fef12c  weights/mlx/model.safetensors
