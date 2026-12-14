@@ -179,7 +179,7 @@ Median local decode increased from 8.602 to 9.500 tokens/s (+10.4%). All three S
 
 ## GPU recurrent state
 
-Rebuild with `build_dense.cmd` for the new `dense_mixer_v3` interface. Keep `recurrent.cuh` beside `dense.cu`. With `--gpu-dense`, eligible Qwen4 layers now compute the four-tap convolution, query/key normalization, decay and delta update, gated normalization and output projection on the same CUDA stream. The state stays in FP32 between steps. The host still handles routing and residual updates.
+Rebuild with `build_dense.cmd` for the `dense_mixer_v4` interface. Keep `recurrent.cuh` beside `dense.cu`. With `--gpu-dense`, eligible Qwen4 layers now compute the four-tap convolution, query/key normalization, decay and delta update, gated normalization and output projection on the same CUDA stream. The state stays in FP32 between steps. The host still handles routing and residual updates.
 
 Each layer needs about 0.63 MiB of parameters plus 2.125 MiB for each retained state. With `--mtp 1`, 30 layers use about 146 MiB in addition to their projections. A layer that cannot fit falls back to CPU recurrence. More state can displace other weights under a fixed budget. Check `cuda_recurrent_layers` and `cuda_attention_layers` in `bench_decode.py` to see actual placement.
 
@@ -216,3 +216,21 @@ On the same RTX 4060 Laptop and Heretic IQ3_XXS model with BF16 per-layer embedd
 The hit rate rose from 80.64% to 89.94% across 176,960 expert jobs. Packed uploads fell from 40.24 to 20.73 GB (−48.5%). Median decode rose from 11.035 to 11.793 tokens/s (+6.9%). Median throughput including prompt processing rose from 8.65 to 9.66 tokens/s (+11.7%). All three generated token hashes and draft acceptance counts matched.
 
 These are local measurements without model loading or HTTP. The prompts also informed cache selection, so the gains need validation on other workloads. The single pass did not control clock speeds, temperature or OS page cache. See the earlier [streaming comparison](COMPARISON.md) for the separate PolyStrata test.
+
+## Paired CUDA mixers
+
+Rebuild the dense DLL with `build_dense.cmd`. After the first chunk places the weights, a fully resident attention or recurrent layer can pass its updated FP32 residual directly to the feed-forward mixer. Each pair now needs one host upload and one stream synchronization. It returns the updated residual, routing input and feed-forward injection scales. Host routing and expert evaluation still follow. Layers with incomplete GPU placement retain separate calls.
+
+The CUDA tests compare both paths for one to four rows, requiring exact equality of the residual, routing input and scales. The residual kernel rounds the multiply and add separately to match the host.
+
+### Direct comparison
+
+With the same laptop, model and command as the [cache test](#expert-cache-locality), `75d262b` ran first and the paired build second. Both ran in fresh processes.
+
+| Prompt | Separate tok/s | Paired tok/s | Separate first / total s | Paired first / total s |
+|---|---:|---:|---:|---:|
+| B-tree | 11.361 | 11.915 | 5.630 / 16.809 | 5.527 / 16.186 |
+| Linked lists | 12.747 | 13.353 | 1.707 / 11.670 | 1.743 / 11.254 |
+| Story | 11.014 | 11.553 | 1.754 / 13.285 | 1.731 / 12.724 |
+
+Median local decode rose 4.9% from 11.361 to 11.915 tokens/s. Median throughput including prefill rose from 9.63 to 10.06 tokens/s. Token hashes, acceptance counts and expert transfers matched for all three 128-token runs. This was one pass without HTTP. Page cache, temperature and clock speeds were uncontrolled.

@@ -1,8 +1,28 @@
 # Qwen4 comparison on a laptop
 
-## CUDA mixer comparison
-
 **EmberRun is still slower than PolyStrata.** The release target is to match it on both generation speed and end-to-end throughput on the same hardware, with output checks. These observations do not establish parity.
+
+## Paired CUDA mixers
+
+The Ryzen 7 7840HS and RTX 4060 Laptop ran each server separately with the Heretic IQ3_XXS GGUF and BF16 per-layer embeddings. A client sent the [same three prompts](bench_chat.py) over a local network SSH tunnel with thinking disabled, temperature zero and 128 output tokens. EmberRun used four workers and `--gpu-dense 2048 --gpu-cache 4096 --mtp 1`. PolyStrata used its deployed speculative settings. Both PolyStrata passes followed service restarts, one before the successful EmberRun run and the other after. An earlier EmberRun connection attempt failed a port check before sending any prompts.
+
+| Server | B-tree | Linked lists | Story | Median after first text | Median overall |
+|---|---:|---:|---:|---:|---:|
+| PolyStrata before EmberRun | 78.74 | 94.26 | 67.25 | 78.74 | 51.13 |
+| EmberRun paired | 11.81 | 13.33 | 11.46 | 11.81 | 9.93 |
+| PolyStrata after EmberRun | 79.37 | 93.87 | 67.10 | 79.37 | 52.68 |
+
+The prompt columns estimate tokens/s as 127 divided by seconds between first and last visible text. Grouped events and network buffering can inflate that estimate. Overall throughput uses all 128 tokens and elapsed time through stream completion. PolyStrata delivered 5.15–5.31 times EmberRun’s median overall throughput in this test.
+
+| Server | B-tree first / total s | Linked lists first / total s | Story first / total s |
+|---|---:|---:|---:|
+| PolyStrata before EmberRun | 0.913 / 2.526 | 0.647 / 1.995 | 0.604 / 2.504 |
+| EmberRun paired | 5.579 / 16.342 | 1.659 / 11.259 | 1.794 / 12.887 |
+| PolyStrata after EmberRun | 0.870 / 2.471 | 0.567 / 1.933 | 0.532 / 2.430 |
+
+EmberRun reported 50/47/46 input tokens and 73/67/85 content events. PolyStrata reported 49/47/45 input tokens and 125/113/126 then 120/113/126 events. EmberRun’s three token hashes matched the [separate and paired local builds](QWEN_BATCH.md#direct-comparison). This does not establish matching text or quality across engines. These prompts have been used for tuning. Cache state, temperatures and clock speeds were uncontrolled.
+
+## Earlier CUDA mixer comparison
 
 Both servers ran separately on the same Ryzen 7 7840HS and RTX 4060 Laptop with the Heretic IQ3_XXS GGUF and BF16 per-layer embeddings. The same client sent [three single-turn prompts](bench_chat.py) in order through a local network SSH tunnel with temperature zero and thinking off. Each response reached 128 tokens. PolyStrata used its deployed speculative settings. EmberRun used four workers, `--gpu-dense 2048 --gpu-cache 4096 --mtp 1`. PolyStrata served the first pass before the EmberRun test and the second after its service restarted.
 

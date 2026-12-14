@@ -9,6 +9,22 @@ from packed import DENSE_TYPES, PackedMatrix
 
 
 class TestDenseGPU(unittest.TestCase):
+    def check_pair(self, mixer, ffn, rows):
+        self.assertRaises(ValueError, mixer, rows(1), ffn=mixer)
+        self.assertRaises(ValueError, ffn, rows(1), ffn=ffn)
+        for n in range(1, 5):
+            h = rows(n)
+            mixer.valid = 0
+            _, scale, (y,) = mixer(h)
+            residual = h + scale * y[:, None, :]
+            x, inject, _ = ffn(residual)
+            mixer.valid = 0
+            actual, scales, updated = mixer(h, ffn=ffn)
+            np.testing.assert_array_equal(updated, residual)
+            np.testing.assert_array_equal(actual, x)
+            np.testing.assert_array_equal(scales, inject)
+        mixer.valid = 0
+
     def test_budget(self):
         self.assertRaises(ValueError, DenseStore, -1)
         self.assertRaises(ValueError, DenseStore, 4097)
@@ -168,6 +184,10 @@ class TestDenseGPU(unittest.TestCase):
         def rows(n):
             return rng.standard_normal((n, 4, 2048), dtype="f4")
 
+        ffn = Mixer.place(
+            store, norm, down, up, rng.standard_normal((4, 8192), dtype="f4")
+        )
+        self.check_pair(mixer, ffn, rows)
         self.assertRaises(ValueError, mixer, rows(1), 1)
         check(rows(4), 0)
         prefix = mixer.snapshot(4)
@@ -229,6 +249,8 @@ class TestDenseGPU(unittest.TestCase):
         self.assertFalse(mixer.enable_recurrent(*params, 3))
         store.size = budget
         self.assertTrue(mixer.enable_recurrent(*params, 3))
+        ffn = Mixer.place(store, np.ones(8192, "f4"), down, up, rand(4, 8192))
+        self.check_pair(mixer, ffn, lambda n: rand(n, 4, 2048))
         ref = Decoder.__new__(Decoder)
         ref.reset()
         ref.store = None

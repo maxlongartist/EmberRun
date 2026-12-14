@@ -436,15 +436,23 @@ class Decoder:
                 h = np.stack(
                     [self.remember_lookup(row, start + j, j) for j, row in enumerate(h)]
                 )
-            x, inject, projected = self.layer_mix(h, i, True)
-            if i in self.device_attention or i in self.device_recurrent:
-                y = projected[0]
-            elif i % 4 == 3:
-                y = self.attention(x, i, projected=projected)
+            # Placement is lazy. After the first chunk an eligible layer can
+            # keep the attention residual on device through the FFN mixer.
+            ffn = self.mixers.get((i, False))
+            if ffn and (i in self.device_attention or i in self.device_recurrent):
+                x, inject, h = self.mixers[i, True](
+                    h, start, len(self.checkpoints), ffn=ffn
+                )
             else:
-                y = self.recurrent(x, i, projected)
-            h += inject * y[:, None, :]
-            x, inject, _ = self.layer_mix(h, i, False)
+                x, inject, projected = self.layer_mix(h, i, True)
+                if i in self.device_attention or i in self.device_recurrent:
+                    y = projected[0]
+                elif i % 4 == 3:
+                    y = self.attention(x, i, projected=projected)
+                else:
+                    y = self.recurrent(x, i, projected)
+                h += inject * y[:, None, :]
+                x, inject, _ = self.layer_mix(h, i, False)
             y, _ = self.moe.forward_batch(i, x, pool)
             h += inject * y[:, None, :]
             if not np.isfinite(h).all():

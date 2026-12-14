@@ -35,7 +35,7 @@ class DenseStore:
             [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
         lib.dense_group.restype = ct.c_int
-        lib.dense_mixer_v3.argtypes = [
+        lib.dense_mixer_v4.argtypes = [
             ct.c_void_p,
             ct.POINTER(_Matrix),
             ct.c_int,
@@ -48,10 +48,12 @@ class DenseStore:
             ct.c_int,
             ct.c_int,
             ct.c_int,
+            ct.POINTER(_Matrix),
+            ct.c_size_t,
         ]
         lib.dense_download.argtypes = lib.dense_upload.argtypes
         lib.dense_download.restype = ct.c_int
-        lib.dense_mixer_v3.restype = ct.c_int
+        lib.dense_mixer_v4.restype = ct.c_int
         self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
@@ -318,7 +320,7 @@ class Mixer:
         self.current = (self.current + keep - 1) % self.slots
         self.valid += keep
 
-    def __call__(self, h, position=0, checkpoints=0):
+    def __call__(self, h, position=0, checkpoints=0, *, ffn=None):
         if (
             not self.store.handle
             or h.ndim != 3
@@ -337,8 +339,17 @@ class Mixer:
             or (checkpoints and (checkpoints != n - 1 or n > self.slots))
         ):
             raise ValueError("Invalid recurrent window")
-        out = np.empty(n * (2052 + sum(self.widths)), dtype=np.float32)
-        if not self.store.lib.dense_mixer_v3(
+        if ffn is not None and (
+            (self.cache is None and not self.slots)
+            or ffn.store is not self.store
+            or len(ffn.desc) != 2
+        ):
+            raise ValueError(
+                "Expected a resident attention or recurrent mixer and a plain FFN mixer in the same store"
+            )
+        width = 8192 if ffn is not None else sum(self.widths)
+        out = np.empty(n * (2052 + width), dtype=np.float32)
+        if not self.store.lib.dense_mixer_v4(
             self.store.handle,
             self.desc,
             len(self.desc),
@@ -351,6 +362,8 @@ class Mixer:
             self.slots,
             self.current,
             int(bool(checkpoints)),
+            ffn.desc if ffn is not None else None,
+            ffn.start if ffn is not None else 0,
         ):
             raise RuntimeError("CUDA mixer failed")
         if self.cache is not None or (self.slots and not checkpoints):
@@ -358,6 +371,8 @@ class Mixer:
         x = out[: n * 2048].reshape(n, 2048)
         inject = out[n * 2048 : n * 2052].reshape(n, 4, 1)
         pos = n * 2052
+        if ffn is not None:
+            return x, inject, out[pos:].reshape(n, 4, 2048)
         extra = []
         for width in self.widths:
             extra.append(out[pos : pos + n * width].reshape(n, width))

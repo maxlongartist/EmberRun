@@ -206,12 +206,12 @@ EXPORT int dense_group(Store *s, const Matrix *w, int n, int mode, int count,
 
 // Reduce 16 groups of 128 elements using eight independent accumulators
 // per group, then combine adjacent pairs, matching the host RMS layout.
-__global__ void normalize_hc(Dense *d, const float *norm) {
+__global__ void normalize_hc(Dense *d, const float *norm, const float *input) {
   int t = threadIdx.x, base = blockIdx.x * 2048;
   int j = (t / 8) * 128 + t % 8;
   float sum = 0;
   for (int i = 0; i < 128; i += 8) {
-    float v = d->x[base + j + i];
+    float v = input[base + j + i];
     sum = __fadd_rn(sum, __fmul_rn(v, v));
   }
   for (int step = 1; step <= 16; step *= 2)
@@ -223,7 +223,7 @@ __global__ void normalize_hc(Dense *d, const float *norm) {
   float denom =
       sqrtf((warp[0] + warp[1] + (warp[2] + warp[3])) * (1.f / 2048.f) + 1e-6f);
   for (int i = t; i < 2048; i += 128) {
-    float v = (d->x[base + i] / denom) * norm[(blockIdx.x % 4) * 2048 + i];
+    float v = (input[base + i] / denom) * norm[(blockIdx.x % 4) * 2048 + i];
     d->x[base + i] = v;
     d->z[base + i] = v;
   }
@@ -368,17 +368,53 @@ EXPORT int dense_download(Store *s, size_t offset, size_t len, float *dst) {
 
 #include "recurrent.cuh"
 
+static bool run_hc(Store *s, const Matrix *w, int count, size_t params,
+                   const float *input, float *tmp) {
+  Dense *d = s->dev;
+  const float *norm = reinterpret_cast<const float *>(s->pool + params);
+  normalize_hc<<<count * 4, 128, 0, s->stream>>>(d, norm, input);
+  inject_hc<<<count * 4, 256, 0, s->stream>>>(d, norm + 8192,
+                                              d->y + count * 2048);
+
+  // hidden consumes only the first 256 floats per row, before read_hc
+  // overwrites that space with the final mixed vectors.
+  bool ok = cudaGetLastError() == cudaSuccess && launch(s, w[0], count, d->y);
+  if (ok) {
+    hidden<<<count, 256, 0, s->stream>>>(d, count * 256, false);
+    ok = cudaGetLastError() == cudaSuccess && launch(s, w[1], count, tmp);
+  }
+  if (ok) {
+    read_hc<<<count * 8, 256, 0, s->stream>>>(d, tmp);
+    ok = cudaGetLastError() == cudaSuccess;
+  }
+  return ok;
+}
+
+__global__ void apply_residual(float *h, const float *inject,
+                               const float *projected) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int j = (i / 8192) * 2048 + i % 2048;
+  // Match the two separate FP32 operations in the host residual update.
+  h[i] = __fadd_rn(h[i], __fmul_rn(inject[i / 2048], projected[j]));
+}
+
 // Fixed layout: down, up, then optional attention projections.
 // Output packs the mixed vector, four injection scales, then projections.
-EXPORT int dense_mixer_v3(Store *s, const Matrix *w, int n, size_t params,
+EXPORT int dense_mixer_v4(Store *s, const Matrix *w, int n, size_t params,
                           int count, const float *h, float *out, size_t attn,
-                          int start, int slots, int current, int save) {
+                          int start, int slots, int current, int save,
+                          const Matrix *ffn, size_t fparams) {
   if (!s || !w || !h || !out || count < 1 || count > 4 || n < 2 || n > 6 ||
       params % 4 || params > s->size ||
       5 * 8192 * sizeof(float) > s->size - params || w[0].cols != 8192 ||
       w[0].rows != 256 || w[1].cols != 256 || w[1].rows != 8192)
     return 0;
   bool full = n == 6;
+  if (ffn && ((!full && !slots) || fparams % 4 || fparams > s->size ||
+              5 * 8192 * sizeof(float) > s->size - fparams ||
+              !valid(s, ffn[0]) || !valid(s, ffn[1]) || ffn[0].cols != 8192 ||
+              ffn[0].rows != 256 || ffn[1].cols != 256 || ffn[1].rows != 8192))
+    return 0;
   if (full &&
       (start < 0 || start > 2048 - count || attn % 4 || attn > s->size ||
        (512 + 2048 * 1024) * sizeof(float) > s->size - attn ||
@@ -406,33 +442,22 @@ EXPORT int dense_mixer_v3(Store *s, const Matrix *w, int n, size_t params,
     }
   }
   Dense *d = s->dev;
-  const float *norm = reinterpret_cast<const float *>(s->pool + params);
+  // In paired mode keep raw residuals between the return header and
+  // projection scratch. The second HC rewrites only the header and scratch.
+  float *input = ffn ? d->y + count * 2052 : d->x;
+  float *qkv = d->y + count * (ffn ? 10244 : 2052);
   size_t bytes = count * 8192 * sizeof(float);
   memcpy(s->input, h, bytes);
-  if (cudaMemcpyAsync(d->x, s->input, bytes, cudaMemcpyHostToDevice,
+  if (cudaMemcpyAsync(input, s->input, bytes, cudaMemcpyHostToDevice,
                       s->stream) != cudaSuccess)
     return 0;
-  normalize_hc<<<count * 4, 128, 0, s->stream>>>(d, norm);
-  inject_hc<<<count * 4, 256, 0, s->stream>>>(d, norm + 8192,
-                                              d->y + count * 2048);
-  float *tmp = d->y + count * 2052;
-  // hidden consumes only the first 256 floats per row, before read_hc
-  // overwrites that space with the final mixed vectors.
-  bool ok = cudaGetLastError() == cudaSuccess && launch(s, w[0], count, d->y);
-  if (ok) {
-    hidden<<<count, 256, 0, s->stream>>>(d, count * 256, false);
-    ok = cudaGetLastError() == cudaSuccess && launch(s, w[1], count, tmp);
-  }
-  if (ok) {
-    read_hc<<<count * 8, 256, 0, s->stream>>>(d, tmp);
-    ok = cudaGetLastError() == cudaSuccess;
-  }
+  bool ok = run_hc(s, w, count, params, input, qkv);
+  float *tmp = qkv;
   for (int i = 2; ok && i < n; ++i) {
     ok = launch(s, w[i], count, tmp);
     tmp += count * w[i].rows;
   }
   if (ok && slots) {
-    float *qkv = d->y + count * 2052;
     float *p = reinterpret_cast<float *>(s->pool + attn);
     Window window{p + rec_params, current, slots, save};
     if (!start &&
@@ -449,7 +474,6 @@ EXPORT int dense_mixer_v3(Store *s, const Matrix *w, int n, size_t params,
     width = 4100;
   }
   if (ok && full) {
-    float *qkv = d->y + count * 2052;
     float *params_attn = reinterpret_cast<float *>(s->pool + attn);
     float *cache = params_attn + 512;
     float *scores = tmp;
@@ -461,6 +485,13 @@ EXPORT int dense_mixer_v3(Store *s, const Matrix *w, int n, size_t params,
                                                         start);
     ok = cudaGetLastError() == cudaSuccess && launch(s, w[5], count, qkv);
     width = 2052 + 2048;
+  }
+  if (ok && ffn) {
+    apply_residual<<<count * 32, 256, 0, s->stream>>>(input,
+                                                      d->y + count * 2048, qkv);
+    ok = cudaGetLastError() == cudaSuccess &&
+         run_hc(s, ffn, count, fparams, input, qkv);
+    width = 2052 + 8192;
   }
   bytes = count * width * sizeof(float);
   ok = ok && cudaMemcpyAsync(s->output, d->y, bytes, cudaMemcpyDeviceToHost,
