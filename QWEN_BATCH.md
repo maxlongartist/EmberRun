@@ -100,3 +100,31 @@ python bench_packed.py /tmp/ember_scalar.dylib
 ```
 
 One M4 Max run compared the generic C path and NEON on synthetic 512 × 2,048 matrices. The harness alternates build order and measures the median of fourteen five-call samples per build. Each expert call uses one vector and each dense call uses four. Across seven expert formats the speedup ranged from 1.24× to 1.61×. Across five dense formats it ranged from 3.95× to 4.54×. The largest relative L2 difference was below 2e-7. Full-model Mac speed remains unmeasured.
+
+## Grouped CUDA projections
+
+Rebuild with `build_dense.cmd` before using `--gpu-dense` after upgrading. The new DLL entry point accepts up to three matrices in one call. A dedicated nonblocking CUDA stream and reusable pinned input and output buffers let the CPU wait once per group. The dense store is single-owner and uses about 4 MiB of pinned host storage in addition to the weights on the GPU.
+
+- Recurrent QKV and gate projections share one input upload. Attention Q, K and V share another.
+- Hyper-connection down and up projections keep the intermediate activation on the device. The shared expert evaluates gate, up, SwiGLU and down in a single group.
+- When the group spans the host and device, the decoder runs the individual products. The CPU-only path needs no CUDA installation.
+
+Run the same prompts in a fresh process for each build. Use the same checkpoint, tokenizer, thread count and memory budgets. The command below uses greedy decoding and no speculative drafts.
+
+```bat
+python bench_decode.py first.gguf second.gguf tokenizer_dir --gpu-dense 2048 --gpu-cache 4096 --tokens 64
+```
+
+The report includes SHA-256 of the generated token IDs as little-endian signed 32-bit integers. Compare the hashes for each prompt before interpreting timing changes. The first request includes lazy weight uploads. Decode speed excludes the first generated token. The overall timer includes generation and state reset, excluding model construction, tokenization, HTTP and display.
+
+### Laptop results for grouped projections
+
+Heretic IQ3_XXS with BF16 PLE, RTX 4060 Laptop and Ryzen 7 7840HS, four workers, 2,048 MiB dense and 4,096 MiB expert cache. One local process per build, previous build first, identical prompt order. All three pairs matched on the first 16 hex digits of the generated token hash. All six responses reached 64 tokens.
+
+| Prompt | ef9feb8 decode tok/s | Grouped decode tok/s | Prior first / total s | Grouped first / total s | Token hash prefix |
+|---|---:|---:|---:|---:|---|
+| B-tree | 5.132 | 5.792 | 7.646 / 19.924 | 7.340 / 18.221 | 763d9d5abbf4364c |
+| Linked lists | 5.280 | 6.056 | 3.297 / 15.232 | 3.095 / 13.505 | e62919bb2741748f |
+| Story | 5.343 | 6.025 | 3.365 / 15.159 | 3.245 / 13.704 | 2f5aa590039c0f26 |
+
+Median decode rose from 5.280 to 6.025 tokens/s (+14.1%). The sample is small and run order, page cache and laptop power management can affect timings. GPU activation rounding can also change outputs on other inputs. See the [separate 128-token streaming comparison](COMPARISON.md) for the PolyStrata baseline.

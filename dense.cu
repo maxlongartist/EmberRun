@@ -38,8 +38,8 @@ template <int kind> __device__ float unpack(const uint8_t *p, int i) {
   return halfscale(p) * sc * q - halfscale(p + 2) * m;
 }
 template <int kind, int batch>
-__global__ void project(Dense *d, size_t offset, int rows, int cols,
-                        int count) {
+__global__ void project(Dense *d, size_t offset, int rows, int cols, int count,
+                        float *out) {
   int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
   if (row >= rows)
     return;
@@ -60,16 +60,24 @@ __global__ void project(Dense *d, size_t offset, int rows, int cols,
     for (int k = 16; k; k /= 2)
       sum[t] += __shfl_down_sync(0xffffffff, sum[t], k);
     if (!lane)
-      d->y[t * rows + row] = sum[t];
+      out[t * rows + row] = sum[t];
   }
 }
 struct Store {
   Dense *dev;
   uint8_t *pool;
   size_t size;
+  cudaStream_t stream;
+  float *input, *output;
 };
 EXPORT void dense_free(Store *s) {
   if (s) {
+    if (s->stream) {
+      cudaStreamSynchronize(s->stream);
+      cudaStreamDestroy(s->stream);
+    }
+    cudaFreeHost(s->input);
+    cudaFreeHost(s->output);
     cudaFree(s->pool);
     cudaFree(s->dev);
     delete s;
@@ -82,7 +90,11 @@ EXPORT Store *dense_new(size_t bytes) {
       available < bytes + sizeof(Dense) + (192u << 20))
     return nullptr;
   Store *s = new Store{nullptr, nullptr, bytes};
-  if (cudaMalloc(&s->dev, sizeof(Dense)) != cudaSuccess ||
+  if (cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking) !=
+          cudaSuccess ||
+      cudaMallocHost(&s->input, sizeof(s->dev->x)) != cudaSuccess ||
+      cudaMallocHost(&s->output, sizeof(s->dev->y)) != cudaSuccess ||
+      cudaMalloc(&s->dev, sizeof(Dense)) != cudaSuccess ||
       cudaMalloc(&s->pool, bytes) != cudaSuccess ||
       cudaMemcpy(&s->dev->weights, &s->pool, sizeof(s->pool),
                  cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -94,28 +106,32 @@ EXPORT Store *dense_new(size_t bytes) {
 EXPORT int dense_upload(Store *s, size_t offset, size_t len, const void *src) {
   if (!s || offset > s->size || len > s->size - offset)
     return 0;
-  return cudaMemcpy(s->pool + offset, src, len, cudaMemcpyHostToDevice) ==
-         cudaSuccess;
+  return cudaMemcpyAsync(s->pool + offset, src, len, cudaMemcpyHostToDevice,
+                         s->stream) == cudaSuccess &&
+         cudaStreamSynchronize(s->stream) == cudaSuccess;
 }
-EXPORT int dense_run(Store *s, size_t offset, int kind, int rows, int cols,
-                     int count, const float *x, float *y) {
-  if (!s || offset > s->size || rows < 1 || rows > maxrows || cols < 1 ||
-      cols > maxcols || count < 1 || count > 4)
-    return 0;
-  int block = kind == 34 ? 32 : 256;
-  if (cols % block || size_t(rows) * (cols / block) * kind > s->size - offset)
-    return 0;
-  if (cudaMemcpy(s->dev->x, x, count * cols * sizeof(float),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return 0;
+// The store has one owner. Enqueue a whole projection group before waiting.
+struct Matrix {
+  size_t offset;
+  int kind, rows, cols;
+};
+static bool valid(Store *s, Matrix w) {
+  int block = w.kind == 34 ? 32 : 256;
+  return w.offset <= s->size && w.rows > 0 && w.rows <= maxrows && w.cols > 0 &&
+         w.cols <= maxcols && w.cols % block == 0 &&
+         size_t(w.rows) * (w.cols / block) * w.kind <= s->size - w.offset;
+}
+static bool launch(Store *s, Matrix w, int count, float *out) {
+  size_t offset = w.offset;
+  int kind = w.kind, rows = w.rows, cols = w.cols;
 #define LAUNCH(k)                                                              \
   case k:                                                                      \
     if (count == 1)                                                            \
-      project<k, 1>                                                            \
-          <<<(rows + 3) / 4, 128>>>(s->dev, offset, rows, cols, count);        \
+      project<k, 1><<<(rows + 3) / 4, 128, 0, s->stream>>>(                    \
+          s->dev, offset, rows, cols, count, out);                             \
     else                                                                       \
-      project<k, 4>                                                            \
-          <<<(rows + 3) / 4, 128>>>(s->dev, offset, rows, cols, count);        \
+      project<k, 4><<<(rows + 3) / 4, 128, 0, s->stream>>>(                    \
+          s->dev, offset, rows, cols, count, out);                             \
     break
   switch (kind) {
     LAUNCH(34);
@@ -127,7 +143,59 @@ EXPORT int dense_run(Store *s, size_t offset, int kind, int rows, int cols,
     return 0;
   }
 #undef LAUNCH
-  return cudaGetLastError() == cudaSuccess &&
-         cudaMemcpy(y, s->dev->y, count * rows * sizeof(float),
-                    cudaMemcpyDeviceToHost) == cudaSuccess;
+  return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ void hidden(Dense *d, int n, bool gated) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float x = d->y[i] * (gated ? 1.f : 0.25f);
+    float act = x * (1.f / (1.f + expf(-fminf(80.f, fmaxf(-80.f, x)))));
+    d->x[i] = gated ? act * d->y[n + i] : act;
+  }
+}
+
+// mode 0: parallel projections, 1: HC down -> SiLU -> up,
+// 2: shared gate and up -> SwiGLU -> down.
+EXPORT int dense_group(Store *s, const Matrix *w, int n, int mode, int count,
+                       const float *x, float *y) {
+  if (!s || !w || !x || !y || n < 1 || n > 3 || count < 1 || count > 4 ||
+      mode < 0 || mode > 2 || (mode && n != mode + 1))
+    return 0;
+  int first = mode ? n - 1 : n, rows = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!valid(s, w[i]))
+      return 0;
+    if (i < first) {
+      if (w[i].cols != w[0].cols || (mode && w[i].rows != w[0].rows))
+        return 0;
+      rows += w[i].rows;
+    } else if (w[i].cols != w[0].rows)
+      return 0;
+  }
+  if (rows > maxrows)
+    return 0;
+  size_t bytes = count * w[0].cols * sizeof(float);
+  memcpy(s->input, x, bytes);
+  bool ok = cudaMemcpyAsync(s->dev->x, s->input, bytes, cudaMemcpyHostToDevice,
+                            s->stream) == cudaSuccess;
+  int pos = 0;
+  for (int i = 0; ok && i < first; ++i) {
+    ok = launch(s, w[i], count, s->dev->y + pos);
+    pos += count * w[i].rows;
+  }
+  if (ok && mode) {
+    int len = count * w[0].rows;
+    hidden<<<(len + 255) / 256, 256, 0, s->stream>>>(s->dev, len, mode == 2);
+    ok = cudaGetLastError() == cudaSuccess &&
+         launch(s, w[first], count, s->dev->y);
+    rows = w[first].rows;
+  }
+  bytes = count * rows * sizeof(float);
+  ok = ok && cudaMemcpyAsync(s->output, s->dev->y, bytes,
+                             cudaMemcpyDeviceToHost, s->stream) == cudaSuccess;
+  if (cudaStreamSynchronize(s->stream) != cudaSuccess || !ok)
+    return 0;
+  memcpy(y, s->output, bytes);
+  return 1;
 }

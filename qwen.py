@@ -15,6 +15,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from moe import Experts, sigmoid
+from dense_gpu import group
 from packed import DENSE_TYPES, PackedMatrix, project, recurrent_product
 
 MAX_POSITIONS = 2048
@@ -190,8 +191,14 @@ class Decoder:
         w = lambda k: self.weight(p + k + ".weight")
         z = rms(h) * w("norm").reshape(4, -1)
         flat = z.reshape(len(h), -1)
-        low = project(w("down"), flat) / 4
-        mask = sigmoid(project(w("up"), low * sigmoid(low))).reshape(z.shape)
+        down, up = w("down"), w("up")
+        fused = group((down, up), flat, 1) if self.store else None
+        if fused is None:
+            low = project(down, flat) / 4
+            logits = project(up, low * sigmoid(low))
+        else:
+            logits = fused[0]
+        mask = sigmoid(logits).reshape(z.shape)
         x = (mask * z).mean(axis=1)
         if p == "output_hc_":
             return x, None
@@ -219,7 +226,10 @@ class Decoder:
             self.state[i] = np.zeros((32, 128, 128), "f4")
         conv = self.conv[i]
         results = []
-        for row, qkv in zip(x, project(w("attn_qkv.weight"), x), strict=True):
+        pair = w("attn_qkv.weight"), w("attn_gate.weight")
+        both = group(pair, x) if self.store else None
+        vectors = both[0] if both else project(pair[0], x)
+        for row, qkv in zip(x, vectors, strict=True):
             conv[:-1] = conv[1:]
             conv[-1] = qkv
             a = (conv.T * w("ssm_conv1d.weight")).sum(axis=1)
@@ -234,14 +244,14 @@ class Decoder:
                 self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
             )
             results.append((rms(y) * w("ssm_norm.weight")).ravel())
-        gate = sigmoid(project(w("attn_gate.weight"), x))
+        gate = sigmoid(both[1] if both else project(pair[1], x))
         return project(w("ssm_out.weight"), np.stack(results) * gate)
 
     def attention(self, x, i):
         w = lambda k: self.weight(f"blk.{i}.attn_{k}.weight")
-        queries = project(w("q"), x)
-        keys = project(w("k"), x)
-        values = project(w("v"), x)
+        weights = w("q"), w("k"), w("v")
+        grouped = group(weights, x) if self.store else None
+        queries, keys, values = grouped or [project(t, x) for t in weights]
         results = []
         for pos, (query, key, value) in enumerate(
             zip(queries, keys, values, strict=True), len(self.history) - len(x)

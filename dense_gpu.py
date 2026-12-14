@@ -8,6 +8,15 @@ import numpy as np
 from packed import PackedMatrix
 
 
+class _Matrix(ct.Structure):
+    _fields_ = [
+        ("offset", ct.c_size_t),
+        ("kind", ct.c_int),
+        ("rows", ct.c_int),
+        ("cols", ct.c_int),
+    ]
+
+
 class DenseStore:
     def __init__(self, mib):
         if type(mib) != int or not 1 <= mib <= 4096:
@@ -21,10 +30,11 @@ class DenseStore:
         lib.dense_free.restype = None
         lib.dense_upload.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_size_t, ct.c_void_p]
         lib.dense_upload.restype = ct.c_int
-        lib.dense_run.argtypes = (
-            [ct.c_void_p, ct.c_size_t] + [ct.c_int] * 4 + [ct.c_void_p] * 2
+        lib.dense_group.argtypes = (
+            [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
-        lib.dense_run.restype = ct.c_int
+        lib.dense_group.restype = ct.c_int
+        self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
             raise RuntimeError("Insufficient GPU memory for dense store")
@@ -67,24 +77,47 @@ class DeviceMatrix:
         return self.batch(x[None, :])[0]
 
     def batch(self, rows):
-        if (
-            not self.store.handle
-            or rows.ndim != 2
-            or not 1 <= len(rows) <= 4
-            or rows.shape[1] != self.cols
-        ):
-            raise ValueError("Expected 1–4 rows and open GPU store")
-        x = np.require(rows, dtype=np.float32, requirements=["A", "C"])
-        out = np.empty((len(x), self.rows), dtype="f4")
-        if not self.store.lib.dense_run(
-            self.store.handle,
-            self.offset,
-            self.kind,
-            self.rows,
-            self.cols,
-            len(x),
-            x.ctypes.data,
-            out.ctypes.data,
-        ):
-            raise RuntimeError("Dense CUDA projection failed")
-        return out
+        return group((self,), rows)[0]
+
+
+def group(weights, rows, mode=0):
+    """Return None for CPU or split storage so callers can use ordinary products."""
+    if (
+        not 1 <= len(weights) <= 3
+        or mode not in (0, 1, 2)
+        or (mode and len(weights) != mode + 1)
+    ):
+        raise ValueError("Invalid projection group")
+    if not all(isinstance(w, DeviceMatrix) for w in weights):
+        return None
+    store = weights[0].store
+    if any(w.store is not store for w in weights):
+        return None
+    if (
+        not store.handle
+        or rows.ndim != 2
+        or not 1 <= len(rows) <= 4
+        or rows.shape[1] != weights[0].cols
+    ):
+        raise ValueError("Expected 1–4 rows and open GPU store")
+    key = tuple(weights)
+    desc = store.groups.get(key)
+    if desc is None:
+        desc = (_Matrix * len(weights))(
+            *(_Matrix(w.offset, w.kind, w.rows, w.cols) for w in weights)
+        )
+        store.groups[key] = desc
+    widths = [weights[-1].rows] if mode else [w.rows for w in weights]
+    x = np.ascontiguousarray(rows, dtype=np.float32)
+    out = np.empty(len(x) * sum(widths), dtype=np.float32)
+    if not store.lib.dense_group(
+        store.handle, desc, len(weights), mode, len(x), x.ctypes.data, out.ctypes.data
+    ):
+        raise RuntimeError("Dense CUDA projection failed")
+    parts = []
+    start = 0
+    for width in widths:
+        end = start + len(x) * width
+        parts.append(out[start:end].reshape(len(x), width))
+        start = end
+    return parts

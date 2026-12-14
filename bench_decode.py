@@ -1,0 +1,57 @@
+"""Measure Qwen4 locally without HTTP and compare token hashes across builds."""
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import time
+
+from bench_chat import PROMPTS
+
+
+def measure(engine, prompt, tokens):
+    ids = engine.message_ids(prompt)
+    start = time.perf_counter()
+    out, first, speed = engine.generate(ids, tokens)
+    elapsed = time.perf_counter() - start
+    digest = hashlib.sha256(struct.pack(f"<{len(out)}i", *out)).hexdigest()
+    return {
+        "input": len(ids),
+        "output": len(out),
+        "token_sha256": digest,
+        "first_s": round(first, 3),
+        "decode_tps": round(speed, 3),
+        "total_s": round(elapsed, 3),
+        "overall_tps": round(len(out) / elapsed, 3),
+        "cumulative_cache": engine.cache_stats(),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trunk")
+    parser.add_argument("table")
+    parser.add_argument("tokenizer")
+    parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument("--threads", type=int, choices=range(1, 9), default=4)
+    parser.add_argument("--gpu-dense", type=int, default=0)
+    parser.add_argument("--gpu-cache", type=int, default=0)
+    args = parser.parse_args()
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    from qwen import Runtime
+
+    engine = Runtime(
+        args.trunk,
+        args.table,
+        args.tokenizer,
+        threads=args.threads,
+        gpu_dense=args.gpu_dense,
+        gpu_cache=args.gpu_cache,
+    )
+    try:
+        for i, prompt in enumerate(PROMPTS, 1):
+            result = measure(engine, prompt, args.tokens)
+            print(json.dumps({"case": i, **result}), flush=True)
+    finally:
+        engine.close()

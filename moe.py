@@ -9,6 +9,7 @@ import gguf
 import numpy as np
 
 from experts import ExpertCache
+from dense_gpu import group
 from packed import DENSE_TYPES, TYPES, PackedMatrix, product, project
 
 
@@ -102,7 +103,12 @@ class Experts:
                     self.shared[layer] = [
                         self.store.place(w) for w in self.shared[layer]
                     ]
-            shared = gated(lambda i, v: project(self.shared[layer][i], v), rows)
+            fused = group(self.shared[layer], rows, 2) if self.store else None
+            shared = (
+                fused[0]
+                if fused
+                else gated(lambda i, v: project(self.shared[layer][i], v), rows)
+            )
             gate = self.t[prefix + "_shexp.weight"].data
         finally:
             if pending is not None:
