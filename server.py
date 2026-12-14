@@ -32,7 +32,7 @@ def completion(data, engine):
     if not isinstance(prompt, str) or type(n) != int or not 1 <= n <= 64:
         raise ValueError
     ids = engine.encode(prompt)
-    if not ids or len(ids) + n > 129:
+    if not ids or len(ids) + n > engine.max_tokens:
         raise ValueError
     return QWEN, ids, n
 
@@ -133,6 +133,7 @@ class Chat(BaseHTTPRequestHandler):
                     "models": self.server.names,
                     "completion": self.server.engine is not None,
                     "gpu": self.server.gpu,
+                    "gpu_mib": self.server.gpu_mib,
                     "batch": self.server.batch,
                     "draft": self.server.draft,
                     "budget": self.server.budget,
@@ -172,7 +173,7 @@ class Chat(BaseHTTPRequestHandler):
         except (ValueError, RecursionError, TypeError):
             return self.error(
                 400,
-                "Use a short text prompt, 1–64 output tokens and at most 129 total tokens."
+                "Use a short text prompt, 1–64 output tokens and at most 2049 total tokens."
                 if engine
                 else "Check model, text messages and context. Only non-streaming greedy generation is supported.",
             )
@@ -246,6 +247,7 @@ class LocalServer(HTTPServer):
     model_path = None
     threads = 1
     gpu = False
+    gpu_mib = 0
     batch = 16
     draft = 0
 
@@ -274,7 +276,10 @@ if __name__ == "__main__":
     parser.add_argument("--draft", type=int, choices=range(5), default=0)
     parser.add_argument("--qwen", nargs=3, metavar=("TRUNK", "TABLE", "TOKENIZER_DIR"))
     parser.add_argument("--expert-cache", type=int, default=0)
+    parser.add_argument("--gpu-mib", type=int, default=0)
     args = parser.parse_args()
+    if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and not args.qwen):
+        parser.error("--gpu-mib requires Qwen and a budget of 0–398 MiB")
     if args.qwen:
         if (
             args.gpu_head
@@ -289,9 +294,13 @@ if __name__ == "__main__":
         with LocalServer(("127.0.0.1", args.port), Chat) as http:
             http.threads = args.threads
             http.budget = args.expert_cache
-            http.engine = Runtime(*args.qwen, args.threads, args.expert_cache)
+            http.gpu = bool(args.gpu_mib)
+            http.gpu_mib = args.gpu_mib
+            http.engine = Runtime(
+                *args.qwen, args.threads, args.expert_cache, gpu_mib=args.gpu_mib
+            )
             try:
-                print("Qwen4 CPU reference on", http.server_address, flush=True)
+                print("Qwen4 completion server on", http.server_address, flush=True)
                 http.serve_forever()
             finally:
                 http.engine.close()

@@ -39,7 +39,15 @@ curl http://127.0.0.1:8766/v1/completions -H 'Content-Type: application/json' \
 
 Requests run serially. Each resets prompt history, attention and recurrent state. The server retains weights between requests. Use `--expert-cache` on the server or `--cache-mib` on the CLI to reserve a maximum payload in MiB for packed expert copies. Both default to zero.
 
-The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 128 positions and predicts one final token. Prompt plus requested output must fit in 129 tokens, with 1–64 output tokens via HTTP. Only greedy raw completions are supported. Long-context sparse attention, streaming, chat and GPU offload remain future work.
+The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 2,048 positions (the tested indexer top-k) and predicts one final token. Prompt plus requested output must fit in 2,049 tokens, with 1–64 output tokens via HTTP. Only greedy raw completions are supported. Long-context sparse attention, streaming and chat remain future work. KV buffers grow geometrically. A synthetic history test covers all 2,048 slots. A real completion with 132 repeated words followed by a five-token prompt crossed the old limit and took 78.9 seconds to first token. Full-length real generation is unverified.
+
+## Optional Windows CUDA projection
+
+With CUDA 13, Visual Studio 2022 Build Tools and an SM 8.9 GPU, run `build_q6.cmd`. Set `EMBER_TEST_CUDA=1` and run `python -m unittest test_q6` to compare mixed and full GPU products with dequantized NumPy weights. Add `--gpu-mib 64` to qwen.py or server.py with `--qwen`. The default is zero. This option requires packed mode.
+
+The budget covers contiguous Q6_K output rows, up to 398 MiB for the whole head. CUDA context, vectors and driver allocations are extra. The loader checks for 192 MiB of remaining headroom after context initialization and fails if memory is insufficient. CPU workers compute remaining rows concurrently.
+
+On an RTX 4060 Laptop with a 64 MiB budget, the four prompts below matched all 20 CPU token IDs. Median decode was 1.66 tokens/s versus 1.64 CPU-only. The difference is too small to recommend enabling CUDA by default. The full head was tested on synthetic weights only.
 
 ## Packed CPU mode
 

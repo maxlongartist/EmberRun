@@ -88,7 +88,7 @@ function render(s) {
   put(
     "config",
     completion
-      ? "CPU reference · " +
+      ? (s.gpu_mib ? "CPU + CUDA · " + s.gpu_mib + " MiB head budget · " : "CPU · ") +
           s.budget +
           " MiB expert cache · " +
           s.threads +

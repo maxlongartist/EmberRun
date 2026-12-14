@@ -11,6 +11,7 @@ from server import QWEN, Chat, LocalServer
 
 
 class Stub:
+    max_tokens = 2049
     stops = frozenset([248044])
 
     def encode(self, x):
@@ -82,9 +83,32 @@ class Qwen(unittest.TestCase):
             )
             self.assertEqual(request("/v1/chat/completions", data)[0], 404)
             self.assertEqual(
-                request("/v1/completions", dict(data, prompt="x" * 129))[0], 400
+                request("/v1/completions", dict(data, prompt="x" * 2049))[0], 400
             )
             stats = request("/stats")[1]
             self.assertNotIn("Paris", json.dumps(stats))
             self.assertTrue(stats["completion"])
             self.assertEqual(stats["totals"]["requests"], 1)
+
+    def test_dense_history(self):
+        from qwen import MAX_POSITIONS, append_kv
+
+        rng = np.random.default_rng(42)
+        layers = {}
+        history = rng.standard_normal((2, 2, MAX_POSITIONS, 256), dtype=np.float32)
+        for pos in range(MAX_POSITIONS):
+            keys, values = append_kv(layers, 3, pos, *history[:, :, pos])
+            if pos in (0, 31, 32, 128, 129, 512, 1024, 2047):
+                np.testing.assert_array_equal(keys, history[0, :, : pos + 1])
+                np.testing.assert_array_equal(values, history[1, :, : pos + 1])
+        with self.assertRaises(ValueError):
+            append_kv(layers, 3, MAX_POSITIONS, *history[:, :, 0])
+
+    def test_context_budget(self):
+        from server import completion
+
+        data = {"model": QWEN, "prompt": "x" * 1985, "max_tokens": 64}
+        self.assertEqual(len(completion(data, Stub())[1]), 1985)
+        data["prompt"] += "x"
+        with self.assertRaises(ValueError):
+            completion(data, Stub())

@@ -1,4 +1,4 @@
-"""Experimental short-context CPU reference for Qwen4 35B-A3B GGUF."""
+"""Experimental short-context decoder for Qwen4 35B-A3B GGUF."""
 
 import argparse
 import os
@@ -14,6 +14,8 @@ from tokenizers import Tokenizer
 
 from moe import Experts, sigmoid
 from packed import DENSE_TYPES, PackedMatrix, recurrent_product
+
+MAX_POSITIONS = 2048
 
 
 def rms(x):
@@ -52,6 +54,21 @@ def delta_step(state, q, k, v, decay, beta):
     return np.einsum("hij,hi->hj", state, q) * np.float32(128**-0.5)
 
 
+def append_kv(layers, layer, pos, key, value):
+    if not 0 <= pos < MAX_POSITIONS:
+        raise ValueError("Position outside dense attention range")
+    cache = layers.get(layer)
+    if cache is None or pos >= cache.shape[2]:
+        capacity = min(MAX_POSITIONS, max(32, 1 << pos.bit_length()))
+        grown = np.empty((2, 2, capacity, 256), dtype=np.float32)
+        if cache is not None:
+            grown[:, :, :pos] = cache
+        layers[layer] = cache = grown
+    cache[0, :, pos] = key
+    cache[1, :, pos] = value
+    return cache[:, :, : pos + 1]
+
+
 class Decoder:
     def __init__(self, trunk, table, mib=128, compact=True):
         self.compact = compact
@@ -71,6 +88,7 @@ class Decoder:
             ("attention.head_count", 16),
             ("full_attention_interval", 4),
             ("hyper_connection.count", 4),
+            ("attention.indexer.top_k", MAX_POSITIONS),
         ]:
             if meta(name) != value:
                 raise ValueError(name)
@@ -170,19 +188,14 @@ class Decoder:
         q = rotary(rms(q) * w("q_norm"), pos)
         k = rotary(rms((w("k") @ x).reshape(2, 256)) * w("k_norm"), pos)
         v = (w("v") @ x).reshape(2, 256)
-        if i not in self.kv:
-            self.kv[i] = np.empty((2, 2, 128, 256), dtype=np.float32)
-        cache = self.kv[i]
-        cache[0, :, pos] = k
-        cache[1, :, pos] = v
-        keys, values = cache[:, :, : pos + 1]
+        keys, values = append_kv(self.kv, i, pos, k, v)
         logits = q.reshape(2, 8, 256) @ keys.transpose(0, 2, 1) / 16
         prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
         prob /= prob.sum(axis=-1, keepdims=True)
         return w("output") @ ((prob @ values).reshape(16, 256) * sigmoid(g)).ravel()
 
     def step(self, token, pool, predict=True):
-        if len(self.history) >= 128 or not 0 <= token < 248320:
+        if len(self.history) >= MAX_POSITIONS or not 0 <= token < 248320:
             raise ValueError("Unsupported context or token")
         self.pool = pool
         self.history.append(token)
@@ -223,7 +236,9 @@ def tokenizer(path):
 
 
 class Runtime:
-    def __init__(self, trunk, table, vocab, threads=4, mib=0, compact=True):
+    max_tokens = MAX_POSITIONS + 1
+
+    def __init__(self, trunk, table, vocab, threads=4, mib=0, compact=True, gpu_mib=0):
         from packed import delta_native, dense_native, native
 
         try:
@@ -237,15 +252,25 @@ class Runtime:
         self.model = Decoder(trunk, table, mib, compact)
         self.pool = ThreadPoolExecutor(threads)
         self.stops = {248044, 248046}
+        self.head = None
+        if gpu_mib:
+            from q6 import SplitHead
+
+            if not compact:
+                raise ValueError("GPU projection requires packed mode")
+            self.head = SplitHead(self.model.t["output.weight"], gpu_mib, self.pool)
+            self.model.dense["output.weight"] = self.head
 
     def close(self):
         self.pool.shutdown()
+        if self.head is not None:
+            self.head.close()
 
     def encode(self, text):
         return self.tok.encode(text, add_special_tokens=False).ids
 
     def generate(self, ids, n):
-        if not ids or n < 1 or len(ids) + n > 129:
+        if not ids or n < 1 or len(ids) + n > self.max_tokens:
             raise ValueError("Input plus output exceeds the short-context limit")
         model = self.model
         start = time.perf_counter()
@@ -282,7 +307,15 @@ if __name__ == "__main__":
         help="Use expanded dense weights and NumPy recurrence for comparison",
     )
     p.add_argument("--show-ids", action="store_true")
+    p.add_argument(
+        "--gpu-mib",
+        type=int,
+        default=0,
+        help="Windows CUDA Q6 output weight budget, 0–398 MiB",
+    )
     args = p.parse_args()
+    if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and args.expanded):
+        p.error("Use 0–398 MiB for packed mode or 0 for expanded")
     engine = Runtime(
         args.trunk,
         args.table,
@@ -290,6 +323,7 @@ if __name__ == "__main__":
         args.threads,
         args.cache_mib,
         not args.expanded,
+        args.gpu_mib,
     )
     print("Loaded", flush=True)
     try:
