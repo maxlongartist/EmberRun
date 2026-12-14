@@ -146,3 +146,11 @@ Same laptop, model and budgets as the grouped projection test. This time the asy
 | Story | 6.077 | 6.879 | 3.152 / 24.054 | 2.961 / 21.426 | adb874dcc5bb1233 |
 
 Median decode improved 11.1% in this run. These results measure the combined change to staging, kernel launches and scheduling. A single pass cannot isolate each contribution or control for thermal drift. The timing run preceded a final per-row route-length validation check and import cleanup. The [PolyStrata comparison](COMPARISON.md) uses a separate streaming client and includes transport latency.
+
+## CUDA hyper-connection mixers
+
+Rebuild with `build_dense.cmd`. The dense store now keeps each eligible mixer's normalization and injection weights on the GPU, charging 160 KiB per mixer to the existing budget. When space is tight the decoder falls back to individual products. The CPU path is unchanged.
+
+The CUDA path normalizes four residual streams, runs down and up projections, computes the mask and injection scales, and combines the streams before returning results. Eligible attention projections consume that mixed vector directly on the same stream. In the [streaming comparison](COMPARISON.md) all 80 trunk mixers used CUDA and 30 chained their next projections. The GPU and host use different reduction orders for some products. Matching the three tested responses does not guarantee identical outputs on other prompts.
+
+Run `set EMBER_TEST_DENSE=1` and `python -m unittest test_dense_gpu` in Command Prompt after building. The tests compare 1–4 rows, with no following projections, a pair of projections or three projections.

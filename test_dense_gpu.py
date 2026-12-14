@@ -74,3 +74,42 @@ class TestDenseGPU(unittest.TestCase):
                 )
         self.assertIsNone(group((a, np.ones(1)), x))
         self.assertRaises(RuntimeError, group, (a, a), x, 1)
+
+    @unittest.skipUnless(os.getenv("EMBER_TEST_DENSE") == "1", "Requires CUDA")
+    def test_mixer(self):
+        from dense_gpu import Mixer, group
+        from moe import sigmoid
+        from qwen import rms
+
+        store = DenseStore(16)
+        self.addCleanup(store.close)
+        rng = np.random.default_rng(324)
+
+        def put(rows, cols):
+            t = matrix(rng, "Q8_0", 34)
+            a = rng.integers(0, 256, (rows, cols // 32, 34), dtype="u1")
+            a[:, :, :2] = [0, 12]
+            t.data = a.reshape(rows, -1)
+            return store.place(PackedMatrix(t))
+
+        down, up = put(256, 8192), put(8192, 256)
+        norm = rng.standard_normal((4, 2048), dtype="f4")
+        inject = rng.standard_normal((4, 8192), dtype="f4") / 64
+        extra = (put(512, 2048), put(256, 2048), put(256, 2048))
+        for tail in ((), extra[:2], extra):
+            mixer = Mixer.place(store, norm, down, up, inject, tail)
+            for n in range(1, 5):
+                h = rng.standard_normal((n, 4, 2048), dtype="f4")
+                z = rms(h) * norm
+                flat = z.reshape(n, -1)
+                gate = group((down, up), flat, 1)[0]
+                x = (sigmoid(gate).reshape(h.shape) * z).mean(axis=1)
+                y = 2 * sigmoid(np.stack([inject @ row for row in flat]) / 4)
+                actual, scales, projections = mixer(h)
+                np.testing.assert_allclose(actual, x, atol=3e-6, rtol=1e-5)
+                np.testing.assert_allclose(scales[:, :, 0], y, atol=3e-6)
+                for a, w in zip(projections, tail, strict=True):
+                    np.testing.assert_array_equal(a, w.batch(actual))
+        self.assertIsNone(Mixer.place(store, norm, down, up, inject[:2]))
+        store.close()
+        self.assertRaises(ValueError, mixer, h)

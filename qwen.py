@@ -14,7 +14,7 @@ import gguf
 import numpy as np
 from tokenizers import Tokenizer
 
-from dense_gpu import group
+from dense_gpu import Mixer, group
 from moe import Experts, sigmoid
 from packed import DENSE_TYPES, PackedMatrix, conv_window, delta_window, project
 
@@ -140,6 +140,7 @@ class Decoder:
             ]
         ]
         self.dense = {}
+        self.mixers = {}
         self.reset()
 
     def reset(self):
@@ -222,7 +223,31 @@ class Decoder:
         conv = (self.ple[::3].T * w("conv1d")).sum(axis=1)
         return h + gated + (conv * sigmoid(conv)).reshape(4, -1)
 
-    def recurrent(self, x, i):
+    def layer_mix(self, h, i, attention):
+        key = (i, attention)
+        prefix = f"blk.{i}."
+        p = prefix + ("hc_attn_" if attention else "hc_ffn_")
+        if self.store:
+            if key not in self.mixers:
+                names = ()
+                if attention:
+                    names = ("q", "k", "v") if i % 4 == 3 else ("qkv", "gate")
+                self.mixers[key] = Mixer.place(
+                    self.store,
+                    *(
+                        self.weight(p + name + ".weight")
+                        for name in ("norm", "down", "up", "inject")
+                    ),
+                    following=tuple(
+                        self.weight(prefix + "attn_" + name + ".weight")
+                        for name in names
+                    ),
+                )
+            if self.mixers[key]:
+                return self.mixers[key](h)
+        return (*self.mix(h, p), None)
+
+    def recurrent(self, x, i, projected=None):
         w = lambda k: self.weight(f"blk.{i}." + k)
         if i not in self.conv:
             self.conv[i] = np.zeros((4, 8192), "f4")
@@ -230,7 +255,7 @@ class Decoder:
         conv = self.conv[i]
         results = []
         pair = w("attn_qkv.weight"), w("attn_gate.weight")
-        both = group(pair, x) if self.store else None
+        both = projected or (group(pair, x) if self.store else None)
         vectors = both[0] if both else project(pair[0], x)
         if self.compact:
             for checkpoint in self.checkpoints:
@@ -278,10 +303,10 @@ class Decoder:
         gate = sigmoid(both[1] if both else project(pair[1], x))
         return project(w("ssm_out.weight"), np.stack(results) * gate)
 
-    def attention(self, x, i, start=None):
+    def attention(self, x, i, start=None, projected=None):
         w = lambda k: self.weight(f"blk.{i}.attn_{k}.weight")
         weights = w("q"), w("k"), w("v")
-        grouped = group(weights, x) if self.store else None
+        grouped = projected or (group(weights, x) if self.store else None)
         queries, keys, values = grouped or [project(t, x) for t in weights]
         results = []
         for pos, (query, key, value) in enumerate(
@@ -344,10 +369,14 @@ class Decoder:
                 h = np.stack(
                     [self.remember_lookup(row, start + j, j) for j, row in enumerate(h)]
                 )
-            x, inject = self.mix(h, f"blk.{i}.hc_attn_")
-            y = self.attention(x, i) if i % 4 == 3 else self.recurrent(x, i)
+            x, inject, projected = self.layer_mix(h, i, True)
+            y = (
+                self.attention(x, i, projected=projected)
+                if i % 4 == 3
+                else self.recurrent(x, i, projected)
+            )
             h += inject * y[:, None, :]
-            x, inject = self.mix(h, f"blk.{i}.hc_ffn_")
+            x, inject, _ = self.layer_mix(h, i, False)
             y, _ = self.moe.forward_batch(i, x, pool)
             h += inject * y[:, None, :]
             if not np.isfinite(h).all():

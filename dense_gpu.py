@@ -34,6 +34,16 @@ class DenseStore:
             [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
         lib.dense_group.restype = ct.c_int
+        lib.dense_mixer.argtypes = [
+            ct.c_void_p,
+            ct.POINTER(_Matrix),
+            ct.c_int,
+            ct.c_size_t,
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_void_p,
+        ]
+        lib.dense_mixer.restype = ct.c_int
         self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
@@ -121,3 +131,72 @@ def group(weights, rows, mode=0):
         parts.append(out[start:end].reshape(len(x), width))
         start = end
     return parts
+
+
+class Mixer:
+    """One resident hyper-connection, optionally followed by QKV projections."""
+
+    @classmethod
+    def place(cls, store, norm, down, up, inject, following=()):
+        if not all(
+            isinstance(w, DeviceMatrix) and w.store is store for w in (down, up)
+        ):
+            return None
+        if not all(isinstance(w, DeviceMatrix) and w.store is store for w in following):
+            following = ()
+        if (down.rows, down.cols, up.rows, up.cols) != (256, 8192, 8192, 256):
+            return None
+        if (
+            not isinstance(inject, np.ndarray)
+            or inject.shape != (4, 8192)
+            or norm.size != 8192
+        ):
+            return None
+        start = (store.used + 3) & ~3
+        if store.size - start < 5 * 8192 * 4:
+            return None
+        data = np.concatenate((norm.reshape(1, -1), inject), dtype=np.float32)
+        if not store.handle or not store.lib.dense_upload(
+            store.handle, start, data.nbytes, data.ctypes.data
+        ):
+            raise RuntimeError("Mixer parameter upload failed")
+        store.used = start + data.nbytes
+        return cls(store, start, (down, up, *following))
+
+    def __init__(self, store, start, weights):
+        self.store = store
+        self.start = start
+        self.desc = (_Matrix * len(weights))(
+            *(_Matrix(w.offset, w.kind, w.rows, w.cols) for w in weights)
+        )
+        self.widths = [w.rows for w in weights[2:]]
+
+    def __call__(self, h):
+        if (
+            not self.store.handle
+            or h.ndim != 3
+            or h.shape[1:] != (4, 2048)
+            or not 1 <= len(h) <= 4
+        ):
+            raise ValueError("Expected one to four residual rows and an open store")
+        h = np.ascontiguousarray(h, dtype=np.float32)
+        n = len(h)
+        out = np.empty(n * (2052 + sum(self.widths)), dtype=np.float32)
+        if not self.store.lib.dense_mixer(
+            self.store.handle,
+            self.desc,
+            len(self.desc),
+            self.start,
+            n,
+            h.ctypes.data,
+            out.ctypes.data,
+        ):
+            raise RuntimeError("CUDA mixer failed")
+        x = out[: n * 2048].reshape(n, 2048)
+        inject = out[n * 2048 : n * 2052].reshape(n, 4, 1)
+        pos = n * 2052
+        extra = []
+        for width in self.widths:
+            extra.append(out[pos : pos + n * width].reshape(n, width))
+            pos += n * width
+        return x, inject, extra
