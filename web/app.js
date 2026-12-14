@@ -94,10 +94,17 @@ function render(s) {
     completion = true;
     if (el("prompt").value === el("prompt").defaultValue) el("prompt").value = example.raw;
     el("limit").replaceChildren(
-      ...[1, 4, 8, 16, 32, 64].map((n) => new Option(n, n, false, n === 4)),
+      ...[1, 4, 8, 16, 32, 64, 128, 256, 512].map((n) => new Option(n, n, false, n === 4)),
     );
     el("hint").hidden = false;
     el("mode-control").hidden = false;
+  }
+  const cache = s.gpu_cache;
+  el("gpu-cache").hidden = !cache;
+  if (cache) {
+    const percent = cache.hits * 100 / Math.max(1, cache.hits + cache.misses);
+    put("gpu-cache", "GPU expert cache · " + fmt(cache.bytes / 1048576) +
+      " MiB · " + fmt(percent) + "% hits · " + fmt(cache.transferred / 1073741824) + " GiB transferred");
   }
   el("draft").hidden = !s.completion || !s.draft;
   if (s.completion && s.draft) {
@@ -113,6 +120,7 @@ function render(s) {
     "config",
     completion
       ? (s.gpu_experts ? "CPU + CUDA experts · " : "CPU · ") +
+          (s.gpu_dense ? s.gpu_dense + " MiB CUDA dense budget · " : "") +
           (s.gpu_mib ? s.gpu_mib + " MiB CUDA head budget · " : "") +
           "Batch " + s.batch + " · " +
           s.budget +
@@ -176,15 +184,45 @@ async function refresh() {
     pending = false;
   }
 }
+async function readStream(response, raw) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "", reply = "";
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) throw Error("The stream ended before generation finished.");
+    pending += value;
+    const frames = pending.split("\n\n");
+    pending = frames.pop();
+    for (const frame of frames) {
+      if (frame.startsWith(": prompt ")) {
+        put("state", "Processing " + frame.slice(9) + " tokens");
+        continue;
+      }
+      if (!frame.startsWith("data: ")) continue;
+      if (frame === "data: [DONE]") return reply;
+      const event = JSON.parse(frame.slice(6));
+      if (event.error) throw Error(event.error.message);
+      const choice = event.choices[0];
+      const delta = raw ? choice?.text : choice?.delta?.content;
+      if (!delta) continue;
+      reply += delta;
+      put("state", "Generating locally");
+      put("reply", reply);
+      el("answer").hidden = false;
+    }
+  }
+}
+let controller;
 el("form").onsubmit = async (e) => {
   e.preventDefault();
-  if (busy) return;
+  if (busy) { controller?.abort(); return; }
   const raw = completion && el("mode").value === "raw";
   busy = true;
   el("mode").disabled = true;
-  el("run").disabled = true;
+  controller = new AbortController();
+  el("run").disabled = !completion;
   el("answer").hidden = true;
-  put("run", "Generating…");
+  put("run", completion ? "Stop generation" : "Generating…");
   put("error", "");
   put("state", "Running locally");
   try {
@@ -192,9 +230,11 @@ el("form").onsubmit = async (e) => {
       raw ? "/v1/completions" : "/v1/chat/completions",
       {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: el("model").value,
+          stream: completion,
           max_tokens: Number(el("limit").value),
           ...(raw
             ? { prompt: el("prompt").value }
@@ -202,18 +242,19 @@ el("form").onsubmit = async (e) => {
         }),
       },
     );
-    const data = await res.json();
-    if (!res.ok) throw Error(data.error.message);
-    put(
-      "reply",
-      (raw ? data.choices[0].text : data.choices[0].message.content) ||
-        "No text generated.",
-    );
+    if (!res.ok) throw Error((await res.json()).error.message);
+    const reply = completion
+      ? await readStream(res, raw)
+      : (await res.json()).choices[0].message.content;
+    put("reply", reply || "No text generated.");
     el("answer").hidden = false;
   } catch (err) {
-    put("error", err.message);
+    put("error", err.name === "AbortError" ? "Stopped generation." : err.message);
   } finally {
     busy = false;
+    controller = null;
+    el("run").disabled = true;
+    put("state", "Checking server");
     el("mode").disabled = false;
     put("run", "Run inference →");
     refresh();

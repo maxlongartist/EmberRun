@@ -15,9 +15,13 @@ struct Buffer {
   float grid[7][16384];
   uint8_t parity[128];
 };
+struct Weights {
+  const uint8_t *row[max_jobs];
+};
 struct Routed {
   Buffer *dev;
-  uint8_t *host;
+  uint8_t *host, *cache;
+  int pages;
 };
 
 __device__ float dot8(const uint8_t *p, int kind, const float *grid,
@@ -36,12 +40,12 @@ __device__ float dot8(const uint8_t *p, int kind, const float *grid,
 }
 
 template <bool down>
-__global__ void project(Buffer *buf, int op, int kind, int grid_id) {
+__global__ void project(Buffer *buf, int op, int kind, int grid_id,
+                        Weights weights) {
   int job = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32,
       lane = threadIdx.x % 32;
   constexpr int blocks = down ? 2 : 8;
-  const uint8_t *p =
-      buf->weights[op] + (job * matrix_blocks + row * blocks) * kind;
+  const uint8_t *p = weights.row[job] + row * blocks * kind;
   const float *x = down ? buf->gate[job] : buf->x[job / 8];
   float sum = 0;
   for (int i = 0; i < blocks; i++)
@@ -70,17 +74,23 @@ EXPORT void routed_free(Routed *h) {
   if (!h)
     return;
   cudaFree(h->dev);
+  cudaFree(h->cache);
   cudaFreeHost(h->host);
   delete h;
 }
 
-EXPORT Routed *routed_new(const float *grid, const uint8_t *parity) {
+EXPORT Routed *routed_new_v3(const float *grid, const uint8_t *parity,
+                             int pages) {
+  if (pages < 0 || pages > 12288 * 256)
+    return nullptr;
+  size_t cache_bytes = size_t(pages) * matrix_blocks;
   size_t free_bytes, total;
   if (cudaMemGetInfo(&free_bytes, &total) != cudaSuccess ||
-      free_bytes < sizeof(Buffer) + (192u << 20))
+      free_bytes < cache_bytes + sizeof(Buffer) + (192u << 20))
     return nullptr;
-  Routed *h = new Routed{nullptr, nullptr};
+  Routed *h = new Routed{nullptr, nullptr, nullptr, pages};
   if (cudaMalloc(&h->dev, sizeof(Buffer)) != cudaSuccess ||
+      (pages && cudaMalloc(&h->cache, cache_bytes) != cudaSuccess) ||
       cudaMallocHost(&h->host, 3 * max_jobs * max_bytes) != cudaSuccess ||
       cudaMemcpy(h->dev->grid, grid, sizeof(h->dev->grid),
                  cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -92,8 +102,9 @@ EXPORT Routed *routed_new(const float *grid, const uint8_t *parity) {
   return h;
 }
 
-EXPORT int routed_run(Routed *h, int count, const int *kinds,
-                      const uint8_t *const *src, const float *x, float *y) {
+EXPORT int routed_run_v3(Routed *h, int count, const int *kinds,
+                         const uint8_t *const *src, const float *x, float *y,
+                         const int *plan) {
   if (!h || count < 1 || count > 4)
     return 0;
   int jobs = count * 8;
@@ -114,16 +125,48 @@ EXPORT int routed_run(Routed *h, int count, const int *kinds,
   for (int op = 0; op < 3; op++) {
     size_t bytes = kinds[op] * matrix_blocks;
     uint8_t *dst = h->host + op * max_jobs * max_bytes;
-    for (int j = 0; j < jobs; j++)
-      memcpy(dst + j * bytes, src[3 * j + op], bytes);
-    if (cudaMemcpy(buf->weights[op], dst, jobs * bytes,
-                   cudaMemcpyHostToDevice) != cudaSuccess)
+    // Nonnegative entries refer to resident page offsets. -1 streams once.
+    // -(slot+2) loads a new resident. Further references in the same
+    // batch can use its address after the ordered copies below.
+    Weights weights = {};
+    int n = 0, tail = max_jobs;
+    for (int j = 0; j < jobs; j++) {
+      int entry = plan[j];
+      if (entry >= h->pages || entry < -h->pages - 1)
+        return 0;
+      if (entry != -1) {
+        int slot = entry >= 0 ? entry : -entry - 2;
+        if (slot + kinds[0] + kinds[1] + kinds[2] > h->pages)
+          return 0;
+        int prefix = (op >= 1 ? kinds[0] : 0) + (op == 2 ? kinds[1] : 0);
+        weights.row[j] = h->cache + size_t(slot + prefix) * matrix_blocks;
+      }
+      if (entry >= 0)
+        continue;
+      uint8_t *staged = dst + (entry == -1 ? n : --tail) * bytes;
+      memcpy(staged, src[3 * j + op], bytes);
+      if (entry == -1) {
+        weights.row[j] = buf->weights[op] + n * bytes;
+        n++;
+      } else {
+        // Use the far end of pinned storage so later misses cannot overwrite
+        // pending asynchronous reads.
+
+        if (cudaMemcpyAsync(const_cast<uint8_t *>(weights.row[j]), staged,
+                            bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+          return 0;
+      }
+    }
+    if (n && cudaMemcpyAsync(buf->weights[op], dst, n * bytes,
+                             cudaMemcpyHostToDevice) != cudaSuccess)
       return 0;
     if (op < 2)
-      project<false><<<dim3(128, jobs), 128>>>(buf, op, kinds[op], ids[op]);
+      project<false>
+          <<<dim3(128, jobs), 128>>>(buf, op, kinds[op], ids[op], weights);
     else {
       activate<<<jobs, 512>>>(buf);
-      project<true><<<dim3(512, jobs), 128>>>(buf, op, kinds[op], ids[op]);
+      project<true>
+          <<<dim3(512, jobs), 128>>>(buf, op, kinds[op], ids[op], weights);
     }
     if (cudaGetLastError() != cudaSuccess)
       return 0;

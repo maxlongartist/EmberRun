@@ -8,7 +8,7 @@
 
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
-**Qwen4 performance** — [Four-token prompt batching and optional CUDA experts](QWEN_BATCH.md) reduced first-token latency in short laptop tests. The CPU path is the default.
+**Qwen4 performance** — [Four-token prompt batching and optional CUDA experts](QWEN_BATCH.md) reduced first-token latency in short laptop tests. The CPU path is the default. [CUDA dense weights and expert caching](QWEN_BATCH.md#resident-weights) are opt-in. The dashboard streams Qwen4 responses and tracks cache usage. [128-token benchmarks](COMPARISON.md) show a substantial gap to PolyStrata.
 
 ## SmolLM2 checkpoint support
 

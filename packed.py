@@ -191,6 +191,6 @@ def recurrent_product(state, q, k, v, decay, beta):
 
 def project(weight, rows):
     """Apply a matrix to prompt rows without changing per-token reduction order."""
-    if isinstance(weight, PackedMatrix):
+    if hasattr(weight, "batch"):
         return weight.batch(rows)
     return np.stack([weight @ row for row in rows])

@@ -102,6 +102,7 @@ def expose_projections(tensors, layers):
 class Decoder:
     def __init__(self, trunk, table, mib=128, compact=True):
         self.compact = compact
+        self.store = None
         self.pool = None
         self.reader = gguf.GGUFReader(trunk)
         self.moe = Experts(self.reader, mib, compact)
@@ -172,6 +173,8 @@ class Decoder:
                 and t.data.nbytes >= 65536
             ):
                 a = PackedMatrix(t, self.pool)
+                if self.store is not None:
+                    a = self.store.place(a)
             elif t.data.ndim == 2 and len(t.data) > 4096:
                 a = np.empty(tuple(map(int, t.shape[::-1])), dtype="f4")
                 for i in range(0, len(a), 2048):
@@ -339,6 +342,8 @@ class Runtime:
         gpu_mib=0,
         batch=4,
         gpu_experts=False,
+        gpu_cache=0,
+        gpu_dense=0,
         draft=0,
     ):
         from packed import delta_native, dense_native, native
@@ -376,17 +381,33 @@ class Runtime:
             self.head = SplitHead(self.model.t["output.weight"], gpu_mib, self.pool)
             self.model.dense["output.weight"] = self.head
 
-        if gpu_experts:
+        if gpu_experts or gpu_cache:
             from routed import RoutedGPU
 
             try:
-                self.model.moe.gpu = RoutedGPU()
+                self.model.moe.gpu = RoutedGPU(gpu_cache, self.model.moe)
             except (OSError, RuntimeError, AttributeError):
+                self.close()
+                raise
+
+        if gpu_dense:
+            from dense_gpu import DenseStore
+
+            try:
+                if not compact:
+                    raise ValueError("Dense CUDA requires packed mode")
+                self.model.store = DenseStore(gpu_dense)
+                self.model.moe.store = self.model.store
+                # Prioritize the projection used at every decode step.
+                self.model.weight("output.weight")
+            except (OSError, ValueError, RuntimeError, AttributeError):
                 self.close()
                 raise
 
     def close(self):
         self.pool.shutdown()
+        if self.model.store is not None:
+            self.model.store.close()
         if self.model.moe.gpu is not None:
             self.model.moe.gpu.close()
         if self.head is not None:
@@ -455,7 +476,7 @@ class Runtime:
                 return predictions[: i + 1]
         return predictions
 
-    def prefill(self, ids, predict):
+    def prefill(self, ids, predict, on_progress=None):
         for start in range(0, len(ids), self.batch):
             part = ids[start : start + self.batch]
             last = predict and start + len(part) == len(ids)
@@ -463,9 +484,15 @@ class Runtime:
                 token = self.model.step(part[0], self.pool, last)
             else:
                 token = self.model.chunk(part, self.pool, last)
+            if on_progress:
+                on_progress(len(self.model.history))
         return token
 
-    def generate(self, ids, n):
+    def cache_stats(self):
+        gpu = self.model.moe.gpu
+        return gpu.cache.stats() if gpu else None
+
+    def generate(self, ids, n, on_tokens=None, on_progress=None):
         if not ids or n < 1 or len(ids) + n > self.max_tokens:
             raise ValueError("Input plus output exceeds the short-context limit")
         model = self.model
@@ -475,16 +502,20 @@ class Runtime:
             prefix = self.chat_prefix() if ids[0] == 248045 else []
             if prefix and len(ids) > len(prefix) and ids[: len(prefix)] == prefix:
                 if self.prefix_state is None:
-                    self.prefill(prefix, False)
+                    self.prefill(prefix, False, on_progress)
                     self.prefix_state = model.snapshot()
                 else:
                     model.restore(self.prefix_state)
                 ids = ids[len(prefix) :]
-            token = self.prefill(ids, True)
+            token = self.prefill(ids, True, on_progress)
             first = time.perf_counter()
             out = [token]
+            if on_tokens:
+                on_tokens(out)
             while len(out) < n and out[-1] not in self.stops:
                 out.extend(self.advance(out[-1], n - len(out)))
+                if on_tokens:
+                    on_tokens(out)
             elapsed = time.perf_counter() - first
             return out, first - start, (len(out) - 1) / max(elapsed, 1e-9)
         finally:
@@ -524,6 +555,18 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, choices=range(1, 5), default=4)
     p.add_argument("--gpu-experts", action="store_true")
     p.add_argument("--draft", type=int, choices=range(4), default=0)
+    p.add_argument(
+        "--gpu-cache",
+        type=int,
+        default=0,
+        help="MiB of resident routed experts, enables CUDA experts",
+    )
+    p.add_argument(
+        "--gpu-dense",
+        type=int,
+        default=0,
+        help="MiB reserved for packed CUDA dense weights",
+    )
     args = p.parse_args()
     if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and args.expanded):
         p.error("Use 0–398 MiB for packed mode or 0 for expanded")
@@ -537,6 +580,8 @@ if __name__ == "__main__":
         args.gpu_mib,
         args.batch,
         args.gpu_experts,
+        args.gpu_cache,
+        args.gpu_dense,
         args.draft,
     )
     print("Loaded", flush=True)
@@ -544,6 +589,8 @@ if __name__ == "__main__":
         for prompt in args.message or args.prompt or ["The capital of France is"]:
             ids = engine.message_ids(prompt) if args.message else engine.encode(prompt)
             out, first, rate = engine.generate(ids, args.tokens)
+            if engine.model.moe.gpu:
+                print("GPU expert cache", engine.model.moe.gpu.cache.stats())
             if args.draft:
                 print("Draft accepted", engine.accepted, "proposed", engine.proposed)
             if args.show_ids:

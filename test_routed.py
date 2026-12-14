@@ -67,3 +67,81 @@ class ExpertGPU(unittest.TestCase):
                         self.assertLess(float(errors.max()), 1e-5)
         finally:
             gpu.close()
+
+
+class ResidencyTests(unittest.TestCase):
+    def test_mixed_slots(self):
+        from routed import Residency
+
+        sizes = [246 * 4096, 330 * 4096] * 20
+        cache = Residency(4096, sizes)
+        self.assertGreater(cache.slots, Residency(4096).slots)
+        spans = sorted((base, base + n * count) for n, groups in cache.groups.items()
+                       for base, count, _ in groups)
+        self.assertEqual(spans[-1][1], cache.bytes)
+        self.assertLessEqual(cache.bytes, 4096 << 20)
+        for a, b in zip(spans, spans[1:]):
+            self.assertEqual(a[1], b[0])
+        for key in (0, 256):
+            size = sizes[key // 256]
+            load, hit = cache.plan([key, key], size)
+            self.assertEqual(-load - 2, hit)
+            self.assertLessEqual(int(hit) * 4096 + size, cache.bytes)
+        self.assertRaises(ValueError, cache.plan, [0], sizes[1])
+
+    def test_eviction_and_protection(self):
+        from routed import SLOT_BYTES, Residency
+
+        c = Residency(2)
+        self.assertEqual(c.slots, 1)
+        self.assertLessEqual(c.stats()["bytes"], 2 << 20)
+        self.assertEqual(c.stats()["bytes"], SLOT_BYTES)
+        self.assertEqual(c.plan([1, 1, 2], 5).tolist(), [-2, 0, -1])
+        self.assertEqual(c.plan([2, 2, 2, 1], 5).tolist(), [-1, -1, -1, 0])
+        self.assertEqual(c.plan([2, 2], 5).tolist(), [-2, 0])
+        self.assertEqual(c.transferred, 30)
+        self.assertEqual(c.hits, 3)
+        self.assertRaises(ValueError, Residency, 1)
+        self.assertRaises(ValueError, c.plan, [10240], 1)
+
+    @unittest.skipUnless(os.getenv("EMBER_TEST_ROUTED") == "1", "Requires CUDA")
+    def test_cache_consistency(self):
+        rng = np.random.default_rng(193)
+        names = ["IQ2_XXS", "IQ2_S", "IQ3_S"]
+        tensors = [
+            SimpleNamespace(tensor_type=gguf.GGMLQuantizationType[n]) for n in names
+        ]
+
+        def parts():
+            result = []
+            for i, n in enumerate(names):
+                packed = rng.integers(0, 256, (4096, TYPES[n]), dtype="u1")
+                packed[:, :2] = [0, 28]
+                result.append(packed.reshape(2048 if i == 2 else 512, -1))
+            return result
+
+        data = [parts() for _ in range(8)]
+        x = rng.standard_normal((4, 2048), dtype=np.float32)
+        gpu = RoutedGPU(48, SimpleNamespace(mats=lambda *_: tensors))
+        try:
+            for seq in (
+                [0, 1, 2, 3, 4, 5, 6, 7],
+                [7, 5, 6, 0, 1, 3, 2, 4],
+                [7, 6, 5, 4, 3, 2, 1, 0],
+            ):
+                keys = seq * 4
+                jobs = [(row, data[k]) for row in x for k in seq]
+                out = gpu.forward(x, tensors, jobs, keys)
+                for j, (row, weights) in enumerate(jobs):
+                    ref = gated(
+                        lambda i, v, w=weights: product(
+                            w[i], tensors[i].tensor_type, v
+                        ),
+                        row,
+                    )
+                    self.assertLess(
+                        np.linalg.norm(ref - out[j]) / np.linalg.norm(ref), 1e-5
+                    )
+            self.assertGreater(gpu.cache.hits, 0)
+        finally:
+            gpu.close()

@@ -24,13 +24,19 @@ def completion(data, engine, chat=False):
     if (
         not isinstance(data, dict)
         or data.get("model") != name
-        or data.get("stream")
+        or type(data.get("stream", False)) is not bool
         or data.get("temperature", 0) != 0
+    ):
+        raise ValueError
+    options = data.get("stream_options", {})
+    if (
+        not isinstance(options, dict)
+        or type(options.get("include_usage", False)) is not bool
     ):
         raise ValueError
     prompt = data.get("prompt")
     n = data.get("max_tokens", 8)
-    if type(n) != int or not 1 <= n <= 64:
+    if type(n) != int or not 1 <= n <= 512:
         raise ValueError
     if chat:
         messages = data.get("messages")
@@ -94,6 +100,68 @@ def prepare(data):
     return model, ids, n
 
 
+class EventStream:
+    """Send verified text only, holding incomplete UTF-8 across token boundaries."""
+
+    def __init__(self, handler, model, chat, include_usage):
+        self.handler = handler
+        self.chat = chat
+        self.include_usage = include_usage
+        self.sent = ""
+        self.base = {
+            "id": ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex,
+            "created": int(time.time()),
+            "model": model,
+            "object": "chat.completion.chunk" if chat else "text_completion",
+        }
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Connection", "close")
+        handler.close_connection = True
+        handler.end_headers()
+        self.chunk("", initial=True)
+
+    def progress(self, processed, total):
+        self.handler.wfile.write(f": prompt {processed}/{total}\n\n".encode())
+        self.handler.wfile.flush()
+
+    def event(self, data):
+        payload = json.dumps(data) if data is not None else "[DONE]"
+        self.handler.wfile.write(("data: " + payload + "\n\n").encode())
+        self.handler.wfile.flush()
+
+    def chunk(self, text, reason=None, initial=False):
+        choice = {"index": 0, "finish_reason": reason}
+        if self.chat:
+            choice["delta"] = (
+                {"role": "assistant"}
+                if initial
+                else ({"content": text} if text else {})
+            )
+        else:
+            choice["text"] = text
+        self.event({**self.base, "choices": [choice]})
+
+    def update(self, ids, final=False):
+        text = self.handler.server.engine.decode(ids)
+        if not final:
+            text = text.rstrip("\ufffd")
+        if not text.startswith(self.sent):
+            raise ValueError("Unstable decoder output")
+        if len(text) > len(self.sent):
+            self.chunk(text[len(self.sent) :])
+            self.sent = text
+
+    def finish(self, ids, reason, usage):
+        self.update(ids, True)
+        self.chunk("", reason)
+        if self.include_usage:
+            self.event({**self.base, "choices": [], "usage": usage})
+        self.event(None)
+
+
 class Chat(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -150,7 +218,11 @@ class Chat(BaseHTTPRequestHandler):
                     "completion": self.server.engine is not None,
                     "gpu": self.server.gpu,
                     "gpu_mib": self.server.gpu_mib,
+                    "gpu_dense": self.server.gpu_dense,
                     "gpu_experts": self.server.gpu_experts,
+                    "gpu_cache": self.server.engine.cache_stats()
+                    if self.server.gpu_experts
+                    else None,
                     "batch": self.server.batch,
                     "draft": self.server.draft,
                     "budget": self.server.budget,
@@ -191,15 +263,29 @@ class Chat(BaseHTTPRequestHandler):
         except (ValueError, RecursionError, TypeError):
             return self.error(
                 400,
-                "Use a text prompt or one user message with thinking off, 1–64 output tokens and at most 2049 total tokens."
+                "Use a text prompt or one user message with thinking off, 1–512 output tokens and at most 2049 total tokens."
                 if engine
                 else "Check model, text messages and context. Only non-streaming greedy generation is supported.",
             )
+        stream = None
         try:
-            result, first, speed = (
-                engine.generate(ids, n)
-                if engine
-                else generate(
+            if engine and data.get("stream"):
+                stream = EventStream(
+                    self,
+                    model,
+                    chat,
+                    data.get("stream_options", {}).get("include_usage", False),
+                )
+                result, first, speed = engine.generate(
+                    ids,
+                    n,
+                    on_tokens=stream.update,
+                    on_progress=lambda count: stream.progress(count, len(ids)),
+                )
+            elif engine:
+                result, first, speed = engine.generate(ids, n)
+            else:
+                result, first, speed = generate(
                     ids,
                     self.server.budget,
                     n,
@@ -210,8 +296,16 @@ class Chat(BaseHTTPRequestHandler):
                     self.server.batch,
                     self.server.draft,
                 )
-            )
+        except (ConnectionError, TimeoutError):
+            return
         except (OSError, RuntimeError, ValueError, FloatingPointError):
+            if stream:
+                try:
+                    stream.event({"error": {"message": "Decoder failed"}})
+                    stream.event(None)
+                except OSError:
+                    pass
+                return
             return self.error(500, "Decoder failed")
         choice = {
             "index": 0,
@@ -219,6 +313,16 @@ class Chat(BaseHTTPRequestHandler):
             if result[-1] in (engine.stops if engine else {2})
             else "length",
         }
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": len(result),
+            "total_tokens": len(ids) + len(result),
+        }
+        if stream:
+            try:
+                stream.finish(result, choice["finish_reason"], usage)
+            except (OSError, ValueError):
+                return
         text = engine.decode(result) if engine else tok.decode(result)
         if chat:
             choice["message"] = {"role": "assistant", "content": text}
@@ -244,6 +348,8 @@ class Chat(BaseHTTPRequestHandler):
                 ),
             }
         )
+        if stream:
+            return
         self.reply(
             200,
             {
@@ -252,11 +358,7 @@ class Chat(BaseHTTPRequestHandler):
                 "object": "chat.completion" if chat else "text_completion",
                 "model": model,
                 "choices": [choice],
-                "usage": {
-                    "prompt_tokens": len(ids),
-                    "completion_tokens": len(result),
-                    "total_tokens": len(ids) + len(result),
-                },
+                "usage": usage,
             },
         )
 
@@ -273,6 +375,7 @@ class LocalServer(HTTPServer):
     gpu = False
     gpu_experts = False
     gpu_mib = 0
+    gpu_dense = 0
     batch = 16
     draft = 0
 
@@ -303,7 +406,13 @@ if __name__ == "__main__":
     parser.add_argument("--expert-cache", type=int, default=0)
     parser.add_argument("--gpu-mib", type=int, default=0)
     parser.add_argument("--gpu-experts", action="store_true")
+    parser.add_argument("--gpu-cache", type=int, default=0)
+    parser.add_argument("--gpu-dense", type=int, default=0)
     args = parser.parse_args()
+    if args.gpu_dense and not args.qwen:
+        parser.error("--gpu-dense requires --qwen")
+    if args.gpu_cache:
+        args.gpu_experts = True
     if args.gpu_experts and not args.qwen:
         parser.error("--gpu-experts requires --qwen")
     if args.batch is None:
@@ -327,9 +436,10 @@ if __name__ == "__main__":
         with LocalServer(("127.0.0.1", args.port), Chat) as http:
             http.threads = args.threads
             http.budget = args.expert_cache
-            http.gpu = bool(args.gpu_mib or args.gpu_experts)
+            http.gpu = bool(args.gpu_mib or args.gpu_experts or args.gpu_dense)
             http.gpu_experts = args.gpu_experts
             http.gpu_mib = args.gpu_mib
+            http.gpu_dense = args.gpu_dense
             http.batch = args.batch
             http.draft = args.draft
             http.engine = Runtime(
@@ -339,6 +449,8 @@ if __name__ == "__main__":
                 gpu_mib=args.gpu_mib,
                 batch=args.batch,
                 gpu_experts=args.gpu_experts,
+                gpu_cache=args.gpu_cache,
+                gpu_dense=args.gpu_dense,
                 draft=args.draft,
             )
             try:

@@ -31,6 +31,7 @@ def gated(mv, x):
 
 class Experts:
     gpu = None
+    store = None
 
     def __init__(self, reader, mib=16, compact=False):
         self.compact = compact
@@ -82,10 +83,11 @@ class Experts:
 
         pending = None
         if self.gpu is not None and not reference:
+            keys = [layer * 256 + int(idx) for ids, _ in routes for idx in ids]
             if pool is None:
-                outputs = self.gpu.forward(rows, tensors, jobs)
+                outputs = self.gpu.forward(rows, tensors, jobs, keys)
             else:
-                pending = pool.submit(self.gpu.forward, rows, tensors, jobs)
+                pending = pool.submit(self.gpu.forward, rows, tensors, jobs, keys)
         else:
             outputs = map(expert, jobs) if pool is None else pool.map(expert, jobs)
         try:
@@ -96,6 +98,10 @@ class Experts:
                     else gguf.dequantize(t.data, t.tensor_type)
                     for t in self.mats(layer, "shexp")
                 ]
+                if self.store is not None:
+                    self.shared[layer] = [
+                        self.store.place(w) for w in self.shared[layer]
+                    ]
             shared = gated(lambda i, v: project(self.shared[layer][i], v), rows)
             gate = self.t[prefix + "_shexp.weight"].data
         finally:

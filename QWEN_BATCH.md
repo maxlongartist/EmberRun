@@ -16,9 +16,29 @@ set OPENBLAS_NUM_THREADS=1
 python server.py --qwen first.gguf second.gguf tokenizer_dir --threads 4 --gpu-experts --port 8766
 ```
 
-The CPU computes routing and shared expert outputs. Each layer stages the selected eight experts per token in packed form and sends them to the GPU. The GPU computes gate, up, activation and down projections. The CPU combines results. Expert weights remain mapped from the GGUF on the host. Repeated experts still incur transfers.
+The CPU computes routing and shared expert outputs. Each layer stages the selected eight experts per token in packed form and sends them to the GPU. The GPU computes gate, up, activation and down projections. The CPU combines results. Expert weights remain mapped from the GGUF on the host. With only `--gpu-experts`, repeated experts still incur transfers.
 
 The CUDA workspace reserves about 42 MiB of device buffers and 41 MiB of pinned host memory, plus the CUDA context and driver overhead. Startup checks for at least 192 MiB of extra free VRAM after accounting for the device buffer. If allocation fails, restart without `--gpu-experts`. The separate `--gpu-mib` limit applies only to the output projection.
+
+## Resident weights
+
+Rebuild both DLLs after upgrading. This example uses 6 GiB of weight storage plus workspace, CUDA overhead and display memory. Check free VRAM before starting.
+
+```bat
+call build_routed.cmd
+call build_dense.cmd
+set EMBER_TEST_ROUTED=1
+set EMBER_TEST_DENSE=1
+python -m unittest test_routed test_dense_gpu
+set OPENBLAS_NUM_THREADS=1
+python server.py --qwen first.gguf second.gguf tokenizer_dir --threads 4 --gpu-dense 2048 --gpu-cache 4096 --port 8766
+```
+
+- `--gpu-dense` reserves 1–4096 MiB for eligible packed matrices. The output projection gets priority. Matrices that do not fit stay on CPU. Use this separately from the split-head option.
+- `--gpu-cache` accepts 2–12288 MiB for routed experts and enables CUDA expert evaluation. Zero disables residency. The cache protects all experts in the current batch and halves frequency counters every 2,048 layer calls. The dashboard and `/stats` report hit and miss counts, allocated weight bytes and cumulative expert upload bytes.
+- Both options default to zero. If allocation fails, reduce the budgets or omit both flags for CPU mode.
+
+[Strata's variable-size expert cache](https://github.com/Niko1221/Strata/blob/53f58154dc32c889d34be7ccd2a0985fc4fa97c7/engine/src/core/expert_cache.cpp#L704) inspired the layout. EmberRun groups layers by the combined packed size of gate, up and down weights. Slots start on 4 KiB boundaries. Each layer contributes an equal slot count before spare space is distributed. Layers of the same size share a pool. Budgets below one full round use a single pool of maximum-size slots. This is an independent implementation.
 
 ## Laptop measurements
 
