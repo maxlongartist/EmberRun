@@ -73,9 +73,17 @@ zig cc -target x86_64-windows-gnu -march=x86_64_v3 -O3 -ffp-contract=off ember.c
 .\EmberRun.cmd --model weights/mlx --resident 130
 ```
 
+## Local inference monitor
+
+After packing a model, start `python server.py --resident 130 --threads 4` or run `Dashboard.cmd` on Windows. Open [the local dashboard](http://127.0.0.1:8765/). Choose a pack and output limit, then run a prompt. No frontend install, account or external analytics are required.
+
+The dashboard polls GET /stats every two seconds while visible. It counts successful chat completions from this server, including API clients. The chart covers the most recent 30 requests. The table holds 60. Session totals reset on server restart. History excludes prompts and answers. The latest reply stays in the page until replaced or reloaded. Metrics update after completion. Time to first token includes decoder startup and prompt processing. Decode speed is the number of tokens after the first divided by elapsed time from first to last. A single token has no decode rate. The memory and thread settings are limits, not measured hardware usage.
+
+Optional [CUDA and Metal Q8 projection](GPU.md) is available for experiments. The CPU is the default.
+
 ## Local chat
 
-Run `python server.py --model weights/test.gguf --resident 130` or substitute the MLX directory. Without a source the server lists available default packs created by pack.py. The OpenAI-style subset supports GET /v1/models and POST /v1/chat/completions, text only, greedy generation, one request at a time. The limit is 512 generated tokens and 4096 total tokens per request. Each request starts a fresh decoder. The unauthenticated server binds to loopback, rejects browser Origin headers and disables request logging. Keep it local. Stop with Ctrl+C.
+Run `python server.py --model weights/test.gguf --resident 130` or substitute the MLX directory. Without a source the server lists available default packs created by pack.py. The OpenAI-style subset supports GET /v1/models and POST /v1/chat/completions, text only, greedy generation, one request at a time. The limit is 512 generated tokens and 4096 total tokens per request. Each request starts a fresh decoder. The unauthenticated server binds to loopback, checks Host and rejects foreign browser origins and disables request logging. Keep it local. Stop with Ctrl+C.
 
 ```sh
 curl http://127.0.0.1:8765/v1/chat/completions \
@@ -96,3 +104,7 @@ Across four short prompts with the current M4 Max build, Q8 matched the FP32 ref
 Q8 uses one FP32 scale per row. Q4 packs groups of 32 signed values into 16 bytes plus one FP32 scale. Both use dynamic INT8 matrix inputs, integer dot products, FP32 accumulation across scales and per-head INT8 KV blocks. KV memory grows by 12,240 bytes per position up to 8192 positions. The C decoder takes token IDs via stdin.
 
 After preparing all sources above, run `shasum -a 256 -c IMPORTS.sha256` and `python -m unittest -v`. Tests cover memory-budget parity, input rejection, MLX unpacking, atomic conversion, real imports and HTTP requests. The real import test skips if either fixture is absent. Optional FP32 checks use torch 2.15.0 and transformers 4.57.6 with `python verify.py q8` or `python verify.py q4`. Model files are excluded from the repository.
+
+## MoE research
+
+The [Qwen4 expert probe](EXPERTS.md) exercises a byte-limited cache against real packed weights with synthetic input. Full Qwen4 text generation remains outside this release.

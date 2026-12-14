@@ -1,12 +1,13 @@
 """Optional loopback-only, single-request chat endpoint."""
 
 import argparse
+from collections import deque
 import json
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from run import generate, resolve_model, root, tok
+from run import gpu_exe, generate, resolve_model, root, tok
 
 MODELS = {
     f"smollm2-135m-{q}": q
@@ -61,9 +62,16 @@ class Chat(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, obj):
-        body = json.dumps(obj).encode()
+        self.send_bytes(status, json.dumps(obj).encode(), "application/json")
+
+    def send_bytes(self, status, body, mime):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", mime)
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+        )
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -73,9 +81,14 @@ class Chat(BaseHTTPRequestHandler):
         self.reply(status, {"error": {"message": message}})
 
     def allowed(self):
+        host = self.headers.get("Host", "")
+        allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+        if self.server.server_port == 80:
+            allowed.update(("localhost", "127.0.0.1"))
         if (
-            self.headers.get("Host", "").split(":")[0] not in ("localhost", "127.0.0.1")
-            or "Origin" in self.headers
+            host not in allowed
+            or self.headers.get("Origin", "http://" + host) != "http://" + host
+            or self.headers.get("Sec-Fetch-Site") == "cross-site"
         ):
             self.error(403, "Local clients only")
             return False
@@ -84,6 +97,26 @@ class Chat(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return
+        assets = {
+            "/": ("index.html", "text/html; charset=utf-8"),
+            "/app.js": ("app.js", "text/javascript"),
+            "/style.css": ("style.css", "text/css"),
+        }
+        if self.path in assets:
+            name, mime = assets[self.path]
+            return self.send_bytes(200, (root / "web" / name).read_bytes(), mime)
+        if self.path == "/stats":
+            return self.reply(
+                200,
+                dict(
+                    models=list(MODELS),
+                    gpu=self.server.gpu,
+                    budget=self.server.budget,
+                    threads=self.server.threads,
+                    history=list(self.server.history),
+                    totals=self.server.totals,
+                ),
+            )
         if self.path != "/v1/models":
             return self.error(404, "Unknown route")
         self.reply(
@@ -116,16 +149,32 @@ class Chat(BaseHTTPRequestHandler):
                 "Check model, text messages and context. Only non-streaming greedy generation is supported.",
             )
         try:
-            result = generate(
+            result, first, speed = generate(
                 ids,
                 self.server.budget,
                 n,
                 MODELS[model],
                 self.server.model_path,
                 self.server.threads,
-            )[0]
+                self.server.gpu,
+            )
         except (OSError, RuntimeError):
             return self.error(500, "Decoder failed")
+        stats = self.server.totals
+        stats["requests"] += 1
+        stats["input"] += len(ids)
+        stats["output"] += len(result)
+        self.server.history.append(
+            dict(
+                id=stats["requests"],
+                at=int(time.time() * 1000),
+                model=model,
+                input=len(ids),
+                output=len(result),
+                speed=round(speed, 2) if len(result) > 1 else None,
+                first=round(first * 1000, 1),
+            )
+        )
         self.reply(
             200,
             {
@@ -152,6 +201,12 @@ class Chat(BaseHTTPRequestHandler):
 class LocalServer(HTTPServer):
     model_path = None
     threads = 1
+    gpu = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history = deque(maxlen=60)
+        self.totals = dict(requests=0, input=0, output=0)
 
     def get_request(self):
         conn, address = super().get_request()
@@ -168,13 +223,19 @@ if __name__ == "__main__":
     )
     parser.add_argument("--model")
     parser.add_argument("--quant", choices=["q8", "q4"], default="q8")
+    parser.add_argument("--gpu-head", action="store_true")
     args = parser.parse_args()
+    if args.gpu_head:
+        if args.quant != "q8" or args.resident < 28 or not gpu_exe.is_file():
+            parser.error("Build ember-gpu and use Q8 with at least 28 MiB resident")
+        MODELS = {k: v for k, v in MODELS.items() if v == "q8"}
     if args.model:
         MODELS = {f"smollm2-135m-{args.quant}": args.quant}
         LocalServer.model_path = resolve_model(args.model, args.quant)
     if not MODELS:
         parser.error("Pack a model first")
     with LocalServer(("127.0.0.1", args.port), Chat) as http:
+        http.gpu = args.gpu_head
         http.budget = args.resident
         http.threads = args.threads
         print("Listening on", http.server_address, flush=True)

@@ -12,6 +12,9 @@ tok = Tokenizer.from_file(str(root / "weights/tokenizer.json"))
 exe = root / ("ember.exe" if os.name == "nt" else "ember")
 
 
+gpu_exe = root / ("ember-gpu.exe" if os.name == "nt" else "ember-gpu")
+
+
 def encode(prompt):
     return tok.encode(
         f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -46,14 +49,16 @@ def resolve_model(source, quant):
     return target
 
 
-def generate(ids, budget, count, quant="q8", model=None, threads=1):
+def generate(ids, budget, count, quant="q8", model=None, threads=1, gpu=False):
     if quant not in ("q4", "q8") or count < 1 or not ids or len(ids) + count - 1 > 8192:
         raise ValueError("invalid quant or context")
     if not 1 <= threads <= 8:
         raise ValueError("threads must be 1 to 8")
+    if gpu and (quant != "q8" or budget < 28):
+        raise ValueError("GPU projection requires Q8 and at least 28 MiB resident")
     start = time.perf_counter()
     cmd = [
-        str(exe),
+        str(gpu_exe if gpu else exe),
         str(model or resolve_model(None, quant)),
         str(budget),
         str(count),
@@ -98,13 +103,20 @@ if __name__ == "__main__":
     p.add_argument("--quant", choices=["q8", "q4"], default="q8")
     p.add_argument("--bench", action="store_true")
     p.add_argument("--model", type=Path, help="GGUF file or MLX/HF directory")
+    p.add_argument(
+        "--gpu-head", action="store_true", help="Experimental Q8 GPU projection"
+    )
     a = p.parse_args()
+    if a.gpu_head and (a.quant != "q8" or a.resident < 28 or not gpu_exe.is_file()):
+        p.error("Build ember-gpu and use Q8 with at least 28 MiB resident")
     model = resolve_model(a.model, a.quant)
     ids = encode(a.prompt)
     baseline = None
-    for budget in [0, 32, 130] if a.bench else [a.resident]:
+    for budget in (
+        ([32, 130] if a.gpu_head else [0, 32, 130]) if a.bench else [a.resident]
+    ):
         runs = [
-            generate(ids, budget, a.tokens, a.quant, model, a.threads)
+            generate(ids, budget, a.tokens, a.quant, model, a.threads, a.gpu_head)
             for _ in range(3 if a.bench else 1)
         ]
         if baseline is None:

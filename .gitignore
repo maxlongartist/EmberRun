@@ -7,3 +7,8 @@ ember
 *.pdb
 *.obj
 .DS_Store
+
+/ember-gpu
+*.dll
+*.lib
+*.exp

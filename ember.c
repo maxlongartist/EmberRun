@@ -128,6 +128,47 @@ static void attention(float *out, float *q, float *k, float *v, int layer,
     }
   }
 }
+#ifdef EMBER_GPU
+#ifdef _WIN32
+static int (*gpu_head)(const int8_t *, int *);
+static int gpu_start(const void *data) {
+  wchar_t path[MAX_PATH];
+  DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+  if (!n || n >= MAX_PATH)
+    return 0;
+  wchar_t *end = wcsrchr(path, L'\\');
+  if (!end || end - path + 17 >= MAX_PATH)
+    return 0;
+  wcscpy(end + 1, L"ember_cuda.dll");
+  HMODULE dll = LoadLibraryExW(path, NULL,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!dll)
+    return 0;
+  int (*start)(const void *) =
+      (int (*)(const void *))GetProcAddress(dll, "gpu_start");
+  gpu_head = (int (*)(const int8_t *, int *))GetProcAddress(dll, "gpu_head");
+  return start && gpu_head && start(data);
+}
+#else
+extern int gpu_start(const void *);
+extern int gpu_head(const int8_t *, int *);
+#endif
+static void project_gpu(float *logits, const float *z) {
+  int8_t x[D];
+  static int sums[V];
+  float s = quant(x, z, D);
+  if (!gpu_head(x, sums))
+    fail("GPU projection failed");
+  int check = getenv("EMBER_VERIFY_GPU") != NULL;
+  for (int j = 0; j < V; j++) {
+    unsigned char *p = pool + 8 + j * (D + 4);
+    if (check && dot(x, (int8_t *)(p + 4), D) != sums[j])
+      fail("GPU dot mismatch");
+    logits[j] = s * (scalar(p) * sums[j]);
+  }
+}
+#endif
 static int step(int id, int pos, int predict) {
   float x[D], z[D], q[D], k[K], v[K], gate[F], up[F];
   static float logits[V];
@@ -168,7 +209,11 @@ static int step(int id, int pos, int predict) {
   if (offset != model_size)
     fail("bad layout");
   offset = 8;
+#ifdef EMBER_GPU
+  project_gpu(logits, z);
+#else
   linear(logits, z, V, D);
+#endif
   int best = 0;
   for (int i = 1; i < V; i++)
     if (logits[i] > logits[best])
@@ -212,6 +257,12 @@ int main(int argc, char **argv) {
   kv = calloc(context * L * 6, sizeof(Block));
   if (!kv || !pool || fread(pool, 1, cap, file) != (size_t)cap)
     fail("allocation/load failed");
+#ifdef EMBER_GPU
+  if (q4 || cap < 8 + V * (D + 4))
+    fail("GPU requires Q8 and at least 28 MiB resident");
+  if (!gpu_start(pool + 8))
+    fail("GPU initialization failed");
+#endif
   char *setting = getenv("EMBER_THREADS");
   int n = setting ? number(setting, MAX_THREADS) : 1;
   if (!n)

@@ -29,6 +29,9 @@ class Api(unittest.TestCase):
 
             self.assertEqual(request("/v1/models")[0], 200)
             self.assertEqual(request("/v1/models", Origin="null")[0], 403)
+            self.assertEqual(request("/stats", Origin="https://example.org")[0], 403)
+            origin = f"http://127.0.0.1:{server.server_port}"
+            self.assertEqual(request("/stats", Origin=origin)[1]["history"], [])
             path = "/v1/chat/completions"
             for m in MODELS:
                 data = dict(
@@ -38,11 +41,22 @@ class Api(unittest.TestCase):
                     ],
                     max_tokens=10,
                 )
-                status, body = request(path, data)
+                status, body = request(path, data, Origin=origin)
                 self.assertEqual(status, 200)
                 self.assertIn("Paris", body["choices"][0]["message"]["content"])
                 self.assertEqual(request(path, dict(data, stream=True))[0], 400)
                 self.assertEqual(request(path, dict(data, max_tokens=513))[0], 400)
+            stats = request("/stats")[1]
+            self.assertEqual(stats["totals"]["requests"], len(MODELS))
+            self.assertNotIn("Paris", json.dumps(stats))
+            self.assertNotIn("France", json.dumps(stats))
+            self.assertGreater(stats["history"][-1]["speed"], 0)
+            self.assertEqual(
+                stats["totals"]["output"], sum(r["output"] for r in stats["history"])
+            )
+            data["max_tokens"] = 1
+            self.assertEqual(request(path, data)[0], 200)
+            self.assertIsNone(request("/stats")[1]["history"][-1]["speed"])
 
 
 if __name__ == "__main__":

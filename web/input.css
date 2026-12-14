@@ -1,0 +1,20 @@
+@import "tailwindcss" source(none);
+@source "./index.html";
+@source "./app.js";
+@layer base {
+  h1,h2 { @apply text-balance font-semibold; }
+  p { @apply text-pretty; }
+  th,td { @apply whitespace-nowrap px-5 py-3 text-right first:text-left; }
+  th { @apply font-medium text-zinc-400; }
+  tr { @apply border-t border-zinc-800; }
+  label { @apply block text-sm font-medium text-zinc-300; }
+  select,textarea { @apply mt-2 block w-full rounded-lg border border-zinc-700 bg-zinc-950 p-3 text-sm text-zinc-100; }
+  :focus-visible { @apply outline-2 outline-offset-2 outline-orange-400; }
+}
+@layer components {
+ .panel { @apply rounded-2xl border border-zinc-800 bg-zinc-900; }
+ .metric { @apply px-5 py-5 sm:px-6; }
+ .metric dt { @apply text-sm text-zinc-400; }
+ .metric dd { @apply mt-2 text-3xl font-semibold; }
+ .unit { @apply text-sm font-normal text-zinc-400; }
+}
