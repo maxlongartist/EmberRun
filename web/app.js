@@ -67,23 +67,38 @@ function chart(history) {
   });
   el("chart").replaceChildren(canvas);
 }
+let completion = false;
 function render(s) {
   const { history, totals } = s,
     latest = history.at(-1);
   if (previous === JSON.stringify(s)) return;
   previous = JSON.stringify(s);
+  if (s.completion && !completion) {
+    completion = true;
+    el("prompt").value = "The capital of France is";
+    el("limit").replaceChildren(
+      ...[1, 4, 8, 16, 32, 64].map((n) => new Option(n, n, false, n === 4)),
+    );
+    el("hint").hidden = false;
+  }
   const selected = el("model").value;
   el("model").replaceChildren(
     ...s.models.map((m) => new Option(m, m, false, m === selected)),
   );
   put(
     "config",
-    (s.gpu ? "CPU + GPU head" : "CPU") +
-      " · " +
-      s.budget +
-      " MiB weight budget · " +
-      s.threads +
-      " thread limit",
+    completion
+      ? "CPU reference · " +
+          s.budget +
+          " MiB expert cache · " +
+          s.threads +
+          " workers"
+      : (s.gpu ? "CPU + GPU head" : "CPU") +
+          " · " +
+          s.budget +
+          " MiB weight budget · " +
+          s.threads +
+          " thread limit",
   );
   put("speed", fmt(latest?.speed));
   put("first", fmt(latest?.first));
@@ -145,18 +160,27 @@ el("form").onsubmit = async (e) => {
   put("error", "");
   put("state", "Running locally");
   try {
-    const res = await fetch("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: el("model").value,
-        max_tokens: Number(el("limit").value),
-        messages: [{ role: "user", content: el("prompt").value }],
-      }),
-    });
+    const res = await fetch(
+      completion ? "/v1/completions" : "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: el("model").value,
+          max_tokens: Number(el("limit").value),
+          ...(completion
+            ? { prompt: el("prompt").value }
+            : { messages: [{ role: "user", content: el("prompt").value }] }),
+        }),
+      },
+    );
     const data = await res.json();
     if (!res.ok) throw Error(data.error.message);
-    put("reply", data.choices[0].message.content || "No text generated.");
+    put(
+      "reply",
+      (completion ? data.choices[0].text : data.choices[0].message.content) ||
+        "No text generated.",
+    );
     el("answer").hidden = false;
   } catch (err) {
     put("error", err.message);

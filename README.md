@@ -2,11 +2,13 @@
 
 **CPU inference for SmolLM2-135M-Instruct with a configurable resident weight budget.** A C11 decoder with optional parallel matrix kernels runs the transformer. Python loads checkpoints, tokenizes prompts and provides a local chat endpoint. No GPU or PyTorch is required for generation.
 
+**Experimental Qwen4 support** — [Run short SC117 completions](QWEN.md) with six packed IQ expert formats on CPU. This separate dashboard mode requires substantial RAM and a specific two-file GGUF layout.
+
 **Faster prompt processing** — The decoder now batches up to 16 prompt tokens automatically. On a 118-token Q8 prompt at a 32 MiB weight budget, median time to first token fell from 3.29 s to 0.59 s on a Ryzen 7 7840HS. [Measurements and reproduction steps](BATCH.md) separate startup gains from decode speed. Both run.py and server.py accept `--batch 1` through `--batch 16` and optional `--draft 4` for verified prompt lookup on repetitive text. Rebuild the native executable after updating.
 
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
-## Checkpoint support
+## SmolLM2 checkpoint support
 
 | Input | Tested | How it runs |
 |---|---|---|
@@ -15,7 +17,7 @@
 | [Hugging Face](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) | BF16 Safetensors | Reads a single model.safetensors with config.json |
 | EmberRun | Q8 and experimental Q4 | C decoder reads the packed file directly |
 
-Only the 135M SmolLM2 architecture with tied embeddings and its original tokenizer is supported. No arbitrary GGUF architectures, sharded checkpoints, adapters, MLX Metal execution or MoE support yet. Use trusted files.
+The formats above use the SmolLM2-135M decoder with tied embeddings and its original tokenizer. Arbitrary GGUF architectures, sharded SmolLM2 checkpoints, adapters and MLX Metal execution remain unsupported. Use trusted files.
 
 Pass a GGUF file or an MLX directory to `--model`. The first load converts in row chunks to a content-addressed file in `weights/cache`. Later launches hash the input again and reuse the conversion. Imports use Q8 by default even for lower-bit sources. Repacking can increase disk space and cannot recover lost precision. Allow 130 MiB per Q8 cache entry or 81 MiB per Q4 entry. The runtime memory setting does not limit conversion, tokenizer or filesystem cache memory.
 
@@ -109,4 +111,4 @@ After preparing all sources above, run `shasum -a 256 -c IMPORTS.sha256` and `py
 
 ## MoE research
 
-The [Qwen4 expert probe](EXPERTS.md) exercises a byte-limited cache against real packed weights with synthetic input. Full Qwen4 text generation remains outside this release.
+The [Qwen4 expert probe](EXPERTS.md) exercises a byte-limited cache against real packed weights with synthetic input. The [experimental Qwen4 decoder](QWEN.md) now runs all 40 layers for short raw completions.

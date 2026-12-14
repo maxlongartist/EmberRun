@@ -1,0 +1,291 @@
+"""Experimental short-context CPU reference for Qwen4 35B-A3B GGUF."""
+
+import argparse
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+if __name__ == "__main__":
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+import gguf
+import numpy as np
+from tokenizers import Tokenizer
+
+from moe import Experts, sigmoid
+
+
+def rms(x):
+    return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)
+
+
+def ple_ids(ids, mult, offsets, sizes, eos):
+    prev = [ids[-1]]
+    for token in reversed(ids[:-1][-2:]):
+        if token == eos:
+            break
+        prev.append(token)
+    prev.extend([eos] * (3 - len(prev)))
+    key = prev[0] * mult[0]
+    rows = []
+    for level in (1, 2):
+        key ^= prev[level] * mult[level]
+        for h in range(8 * (level - 1), 8 * level):
+            rows.append(offsets[h] + key % sizes[h])
+    return rows
+
+
+def rotary(x, pos):
+    theta = pos * 10000000.0 ** (-np.arange(32, dtype="f4") / 32)
+    s, c = np.sin(theta), np.cos(theta)
+    a, b = x[:, :32].copy(), x[:, 32:64].copy()
+    x[:, :32] = a * c - b * s
+    x[:, 32:64] = a * s + b * c
+    return x
+
+
+def delta_step(state, q, k, v, decay, beta):
+    state *= decay[:, None, None]
+    error = (v - np.einsum("hij,hi->hj", state, k)) * beta[:, None]
+    state += k[:, :, None] * error[:, None, :]
+    return np.einsum("hij,hi->hj", state, q) * np.float32(128**-0.5)
+
+
+class Decoder:
+    def __init__(self, trunk, table, mib=128):
+        self.reader = gguf.GGUFReader(trunk)
+        self.moe = Experts(self.reader, mib)
+        self.t = self.moe.t
+
+        def meta(k):
+            return self.reader.fields["qwen4exp." + k].contents()
+
+        for name, value in [
+            ("block_count", 40),
+            ("embedding_length", 2048),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("attention.head_count", 16),
+            ("full_attention_interval", 4),
+            ("hyper_connection.count", 4),
+        ]:
+            if meta(name) != value:
+                raise ValueError(name)
+        self.side = gguf.GGUFReader(table)
+        self.table = next(
+            t for t in self.side.tensors if t.name == "per_layer_token_embd.weight"
+        )
+        self.keys = [
+            meta("ple." + s)
+            for s in [
+                "layer_multipliers",
+                "head_offsets",
+                "head_vocab_sizes",
+                "eos_token_id",
+            ]
+        ]
+        self.dense = {}
+        self.reset()
+
+    def reset(self):
+        self.history = []
+        self.ple = np.zeros((10, 8192), "f4")
+        self.conv = {}
+        self.state = {}
+        self.kv = {}
+
+    def weight(self, name):
+        if name not in self.dense:
+            t = self.t[name]
+            if t.data.ndim == 2 and len(t.data) > 4096:
+                a = np.empty(tuple(map(int, t.shape[::-1])), dtype="f4")
+                for i in range(0, len(a), 2048):
+                    a[i : i + 2048] = gguf.dequantize(
+                        t.data[i : i + 2048], t.tensor_type
+                    )
+            else:
+                a = gguf.dequantize(t.data, t.tensor_type).astype("f4", copy=False)
+            self.dense[name] = a
+        return self.dense[name]
+
+    def mix(self, h, p):
+        w = lambda k: self.weight(p + k + ".weight")
+        z = rms(h) * w("norm").reshape(4, -1)
+        low = w("down") @ z.ravel() / 4
+        mask = sigmoid(w("up") @ (low * sigmoid(low))).reshape(4, -1)
+        x = (mask * z).mean(axis=0)
+        if p == "output_hc_":
+            return x, None
+        return x, 2 * sigmoid(w("inject") @ z.ravel() / 4)[:, None]
+
+    def lookup(self, h):
+        rows = ple_ids(self.history, *self.keys)
+        vec = gguf.dequantize(self.table.data[rows], self.table.tensor_type).ravel()
+        w = lambda k: self.weight("blk.1.ple_" + k + ".weight")
+        key = rms((w("key") @ vec).reshape(4, -1)) * w("norm_key").reshape(4, -1)
+        query = rms(h) * w("norm_query").reshape(4, -1)
+        s = (key * query).sum(axis=1) * np.float32(2048**-0.5)
+        gated = sigmoid(np.sign(s) * np.sqrt(np.maximum(abs(s), 1e-6)))[:, None] * (
+            w("value") @ vec
+        )
+        self.ple[:-1] = self.ple[1:]
+        self.ple[-1] = rms(gated).ravel() * w("norm_conv")
+        conv = (self.ple[::3].T * w("conv1d")).sum(axis=1)
+        return h + gated + (conv * sigmoid(conv)).reshape(4, -1)
+
+    def recurrent(self, x, i):
+        w = lambda k: self.weight(f"blk.{i}." + k)
+        if i not in self.conv:
+            self.conv[i] = np.zeros((4, 8192), "f4")
+            self.state[i] = np.zeros((32, 128, 128), "f4")
+        conv = self.conv[i]
+        conv[:-1] = conv[1:]
+        conv[-1] = w("attn_qkv.weight") @ x
+        a = (conv.T * w("ssm_conv1d.weight")).sum(axis=1)
+        qk, v = np.split((a * sigmoid(a)).reshape(64, 128), [32])
+        qk /= np.sqrt((qk * qk).sum(axis=1, keepdims=True) + 1e-6)
+        q, k = np.split(qk, 2)
+        beta = sigmoid(w("ssm_beta.weight") @ x)
+        alpha = w("ssm_alpha.weight") @ x + w("ssm_dt.bias")
+        decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
+        y = delta_step(
+            self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
+        )
+        z = sigmoid(w("attn_gate.weight") @ x)
+        return w("ssm_out.weight") @ ((rms(y) * w("ssm_norm.weight")).ravel() * z)
+
+    def attention(self, x, i):
+        w = lambda k: self.weight(f"blk.{i}.attn_{k}.weight")
+        pos = len(self.history) - 1
+        q, g = np.split((w("q") @ x).reshape(16, 512), 2, axis=1)
+        q = rotary(rms(q) * w("q_norm"), pos)
+        k = rotary(rms((w("k") @ x).reshape(2, 256)) * w("k_norm"), pos)
+        v = (w("v") @ x).reshape(2, 256)
+        past = self.kv.setdefault(i, [])
+        past.append((k, v))
+        keys, values = np.stack(past).transpose(1, 2, 0, 3)
+        logits = q.reshape(2, 8, 256) @ keys.transpose(0, 2, 1) / 16
+        prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
+        prob /= prob.sum(axis=-1, keepdims=True)
+        return w("output") @ ((prob @ values).reshape(16, 256) * sigmoid(g)).ravel()
+
+    def step(self, token, pool, predict=True):
+        if len(self.history) >= 128 or not 0 <= token < 248320:
+            raise ValueError("Unsupported context or token")
+        self.history.append(token)
+        t = self.t["token_embd.weight"]
+        h = np.tile(gguf.dequantize(t.data[token : token + 1], t.tensor_type), (4, 1))
+        for i in range(self.moe.layers):
+            if i == 1:
+                h = self.lookup(h)
+            x, inject = self.mix(h, f"blk.{i}.hc_attn_")
+            h += inject * (self.attention(x, i) if i % 4 == 3 else self.recurrent(x, i))
+            x, inject = self.mix(h, f"blk.{i}.hc_ffn_")
+            y, _ = self.moe.forward(i, x, pool)
+            h += inject * y
+            if not np.isfinite(h).all():
+                raise FloatingPointError(i)
+        if predict:
+            z, _ = self.mix(h, "output_hc_")
+            logits = self.weight("output.weight") @ z
+            if not np.isfinite(logits).all():
+                raise FloatingPointError("logits")
+            return int(logits.argmax())
+
+
+def tokenizer(path):
+    from tokenizers import decoders, models, pre_tokenizers
+
+    path = Path(path)
+    if path.is_file():
+        path = path.parent
+    tok = Tokenizer(
+        models.BPE.from_file(str(path / "vocab.json"), str(path / "merges.txt"))
+    )
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    if tok.get_vocab_size() != 248320 or tok.token_to_id("ĠParis") != 11751:
+        raise ValueError("Expected the SC117 byte-level BPE vocabulary")
+    return tok
+
+
+class Runtime:
+    def __init__(self, trunk, table, vocab, threads=4, mib=0):
+        from packed import native
+
+        native()
+        self.tok = tokenizer(vocab)
+        self.model = Decoder(trunk, table, mib)
+        self.pool = ThreadPoolExecutor(threads)
+        self.stops = {248044, 248046}
+
+    def close(self):
+        self.pool.shutdown()
+
+    def encode(self, text):
+        return self.tok.encode(text, add_special_tokens=False).ids
+
+    def generate(self, ids, n):
+        if not ids or n < 1 or len(ids) + n > 129:
+            raise ValueError("Input plus output exceeds the short-context limit")
+        model = self.model
+        start = time.perf_counter()
+        try:
+            for i, t in enumerate(ids):
+                token = model.step(t, self.pool, i == len(ids) - 1)
+            first = time.perf_counter()
+            out = [token]
+            while len(out) < n and out[-1] not in self.stops:
+                out.append(model.step(out[-1], self.pool))
+            elapsed = time.perf_counter() - first
+            return out, first - start, (len(out) - 1) / max(elapsed, 1e-9)
+        finally:
+            model.reset()
+
+    def decode(self, ids):
+        return self.tok.decode(
+            [i for i in ids if i not in self.stops], skip_special_tokens=False
+        )
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("trunk")
+    p.add_argument("table")
+    p.add_argument("tokenizer", type=Path)
+    p.add_argument("--prompt", action="append")
+    p.add_argument("--tokens", type=int, default=4)
+    p.add_argument("--threads", type=int, choices=range(1, 9), default=4)
+    p.add_argument("--cache-mib", type=int, default=0)
+    args = p.parse_args()
+    engine = Runtime(
+        args.trunk, args.table, args.tokenizer, args.threads, args.cache_mib
+    )
+    print("Loaded", flush=True)
+    try:
+        for prompt in args.prompt or ["The capital of France is"]:
+            out, first, rate = engine.generate(engine.encode(prompt), args.tokens)
+            print(
+                repr(engine.decode(out)),
+                len(out),
+                round(first, 3),
+                "s to first token",
+                round(rate, 3),
+                "tok/s",
+                flush=True,
+            )
+        print(
+            "Dense cache MiB",
+            round(
+                sum(
+                    v.nbytes
+                    for v in [
+                        *engine.model.dense.values(),
+                        *(t for mats in engine.model.moe.shared.values() for t in mats),
+                    ]
+                )
+                / 2**20
+            ),
+        )
+    finally:
+        engine.close()

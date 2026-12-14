@@ -1,19 +1,40 @@
 """Optional loopback-only, single-request chat endpoint."""
 
 import argparse
-from collections import deque
 import json
 import time
 import uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from run import gpu_exe, generate, resolve_model, root, tok
+from run import generate, gpu_exe, resolve_model, root, tok
 
 MODELS = {
     f"smollm2-135m-{q}": q
     for q in ("q8", "q4")
     if (root / f"weights/model.{q}").is_file()
 }
+
+
+QWEN = "qwen4-sc117-iq3"
+
+
+def completion(data, engine):
+    if (
+        not isinstance(data, dict)
+        or data.get("model") != QWEN
+        or data.get("stream")
+        or data.get("temperature", 0) != 0
+    ):
+        raise ValueError
+    prompt = data.get("prompt")
+    n = data.get("max_tokens", 8)
+    if not isinstance(prompt, str) or type(n) != int or not 1 <= n <= 64:
+        raise ValueError
+    ids = engine.encode(prompt)
+    if not ids or len(ids) + n > 129:
+        raise ValueError
+    return QWEN, ids, n
 
 
 def prepare(data):
@@ -108,16 +129,17 @@ class Chat(BaseHTTPRequestHandler):
         if self.path == "/stats":
             return self.reply(
                 200,
-                dict(
-                    models=list(MODELS),
-                    gpu=self.server.gpu,
-                    batch=self.server.batch,
-                    draft=self.server.draft,
-                    budget=self.server.budget,
-                    threads=self.server.threads,
-                    history=list(self.server.history),
-                    totals=self.server.totals,
-                ),
+                {
+                    "models": self.server.names,
+                    "completion": self.server.engine is not None,
+                    "gpu": self.server.gpu,
+                    "batch": self.server.batch,
+                    "draft": self.server.draft,
+                    "budget": self.server.budget,
+                    "threads": self.server.threads,
+                    "history": list(self.server.history),
+                    "totals": self.server.totals,
+                },
             )
         if self.path != "/v1/models":
             return self.error(404, "Unknown route")
@@ -127,7 +149,7 @@ class Chat(BaseHTTPRequestHandler):
                 "object": "list",
                 "data": [
                     {"object": "model", "id": m, "owned_by": "local", "created": 0}
-                    for m in MODELS
+                    for m in self.server.names
                 ],
             },
         )
@@ -135,7 +157,8 @@ class Chat(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
-        if self.path != "/v1/chat/completions":
+        engine = self.server.engine
+        if self.path != ("/v1/completions" if engine else "/v1/chat/completions"):
             return self.error(404, "Unknown route")
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -144,55 +167,66 @@ class Chat(BaseHTTPRequestHandler):
                 or not 0 < length <= 65536
             ):
                 raise ValueError
-            model, ids, n = prepare(json.loads(self.rfile.read(length)))
+            data = json.loads(self.rfile.read(length))
+            model, ids, n = completion(data, engine) if engine else prepare(data)
         except (ValueError, RecursionError, TypeError):
             return self.error(
                 400,
-                "Check model, text messages and context. Only non-streaming greedy generation is supported.",
+                "Use a short text prompt, 1–64 output tokens and at most 129 total tokens."
+                if engine
+                else "Check model, text messages and context. Only non-streaming greedy generation is supported.",
             )
         try:
-            result, first, speed = generate(
-                ids,
-                self.server.budget,
-                n,
-                MODELS[model],
-                self.server.model_path,
-                self.server.threads,
-                self.server.gpu,
-                self.server.batch,
-                self.server.draft,
+            result, first, speed = (
+                engine.generate(ids, n)
+                if engine
+                else generate(
+                    ids,
+                    self.server.budget,
+                    n,
+                    MODELS[model],
+                    self.server.model_path,
+                    self.server.threads,
+                    self.server.gpu,
+                    self.server.batch,
+                    self.server.draft,
+                )
             )
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError, FloatingPointError):
             return self.error(500, "Decoder failed")
+        choice = {
+            "index": 0,
+            "finish_reason": "stop"
+            if result[-1] in (engine.stops if engine else {2})
+            else "length",
+        }
+        if engine:
+            choice["text"] = engine.decode(result)
+        else:
+            choice["message"] = {"role": "assistant", "content": tok.decode(result)}
         stats = self.server.totals
         stats["requests"] += 1
         stats["input"] += len(ids)
         stats["output"] += len(result)
         self.server.history.append(
-            dict(
-                id=stats["requests"],
-                at=int(time.time() * 1000),
-                model=model,
-                input=len(ids),
-                output=len(result),
-                speed=round(speed, 2) if len(result) > 1 else None,
-                first=round(first * 1000, 1),
-            )
+            {
+                "id": stats["requests"],
+                "at": int(time.time() * 1000),
+                "model": model,
+                "input": len(ids),
+                "output": len(result),
+                "speed": round(speed, 2) if len(result) > 1 else None,
+                "first": round(first * 1000, 1),
+            }
         )
         self.reply(
             200,
             {
                 "id": "chatcmpl-" + uuid.uuid4().hex,
                 "created": int(time.time()),
-                "object": "chat.completion",
+                "object": "text_completion" if engine else "chat.completion",
                 "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": tok.decode(result)},
-                        "finish_reason": "stop" if result[-1] == 2 else "length",
-                    }
-                ],
+                "choices": [choice],
                 "usage": {
                     "prompt_tokens": len(ids),
                     "completion_tokens": len(result),
@@ -203,6 +237,12 @@ class Chat(BaseHTTPRequestHandler):
 
 
 class LocalServer(HTTPServer):
+    engine = None
+
+    @property
+    def names(self):
+        return [QWEN] if self.engine else list(MODELS)
+
     model_path = None
     threads = 1
     gpu = False
@@ -212,7 +252,7 @@ class LocalServer(HTTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.history = deque(maxlen=60)
-        self.totals = dict(requests=0, input=0, output=0)
+        self.totals = {"requests": 0, "input": 0, "output": 0}
 
     def get_request(self):
         conn, address = super().get_request()
@@ -232,7 +272,32 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-head", action="store_true")
     parser.add_argument("--batch", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--draft", type=int, choices=range(5), default=0)
+    parser.add_argument("--qwen", nargs=3, metavar=("TRUNK", "TABLE", "TOKENIZER_DIR"))
+    parser.add_argument("--expert-cache", type=int, default=0)
     args = parser.parse_args()
+    if args.qwen:
+        if (
+            args.gpu_head
+            or args.model
+            or args.draft
+            or args.quant != "q8"
+            or not 0 <= args.expert_cache <= 4096
+        ):
+            parser.error("Use Qwen alone with 0–4096 MiB expert cache")
+        from qwen import Runtime
+
+        with LocalServer(("127.0.0.1", args.port), Chat) as http:
+            http.threads = args.threads
+            http.budget = args.expert_cache
+            http.engine = Runtime(*args.qwen, args.threads, args.expert_cache)
+            try:
+                print("Qwen4 CPU reference on", http.server_address, flush=True)
+                http.serve_forever()
+            finally:
+                http.engine.close()
+        raise SystemExit
+    if tok is None:
+        parser.error("Install SmolLM2 tokenizer or select --qwen")
     if args.gpu_head:
         if args.quant != "q8" or args.resident < 28 or not gpu_exe.is_file():
             parser.error("Build ember-gpu and use Q8 with at least 28 MiB resident")

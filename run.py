@@ -8,7 +8,11 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 root = Path(__file__).resolve().parent
-tok = Tokenizer.from_file(str(root / "weights/tokenizer.json"))
+tok = (
+    Tokenizer.from_file(str(root / "weights/tokenizer.json"))
+    if (root / "weights/tokenizer.json").is_file()
+    else None
+)
 exe = root / ("ember.exe" if os.name == "nt" else "ember")
 
 

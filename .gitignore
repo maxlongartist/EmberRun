@@ -12,3 +12,6 @@ ember
 *.dll
 *.lib
 *.exp
+
+/iq.dylib
+/iq.so

@@ -1,5 +1,7 @@
 # Qwen4 expert cache experiment
 
+For end-to-end generation and the native kernel benchmark, see [Qwen4 short completions](QWEN.md). This page describes the earlier cache probe.
+
 Run `python experts.py /path/to/trunk.gguf --layer 0 --mib 16` with a trusted qwen4exp GGUF containing packed expert tensors and an FP32 router. This probe is separate from the SmolLM2 text decoder.
 
 The script reads the checkpoint layout and computes raw router scores for a seeded synthetic 2,048-element input. It selects the eight highest scores in the tested model, evaluates the separate gated feed-forward experts and compares their output arrays against uncached evaluation. The cache evicts least recently used entries by packed byte size. It bypasses entries larger than its budget. Temporary dequantization buffers, file mappings and Python overhead are outside the limit.
