@@ -154,3 +154,25 @@ Rebuild with `build_dense.cmd`. The dense store now keeps each eligible mixer's 
 The CUDA path normalizes four residual streams, runs down and up projections, computes the mask and injection scales, and combines the streams before returning results. Eligible attention projections consume that mixed vector directly on the same stream. In the [streaming comparison](COMPARISON.md) all 80 trunk mixers used CUDA and 30 chained their next projections. The GPU and host use different reduction orders for some products. Matching the three tested responses does not guarantee identical outputs on other prompts.
 
 Run `set EMBER_TEST_DENSE=1` and `python -m unittest test_dense_gpu` in Command Prompt after building. The tests compare 1–4 rows, with no following projections, a pair of projections or three projections.
+
+## GPU attention and BF16 keys and values
+
+Rebuild the dense library with `build_dense.cmd` before running `--gpu-dense`. The packed Qwen4 decoder can load 512 × 2048 BF16 key and value projections directly into its CUDA store. Each weight is widened to FP32 during the dot product. Other BF16 tensors retain their original handling.
+
+For a full-attention layer with all projections resident, the mixer normalizes queries and keys, applies rotary embeddings, appends keys and values, evaluates causal attention, applies the gate and projects the result back to the residual width in one call. Each token sees only its own position and earlier positions. The CPU still updates residuals and handles the recurrent layers. The separate prediction layer retains its own cache.
+
+The dense budget covers both the packed weights and the new cache. Each eligible layer reserves 8 MiB for 2,048 FP32 key and value rows and 2 KiB for normalization weights. The ten layers on Heretic also use 40 MiB for BF16 key and value weights. If the store cannot fit a complete cache, attention runs on the host using any projections that fit on the GPU. A tighter budget can leave fewer dense weights resident elsewhere.
+
+Speculative decoding overwrites rejected rows at their original positions. Snapshots copy only the active prefix. The CUDA test compares the attention output against host attention at the beginning and end of the supported context, including a prefix restore after another request and a budget that fits projections without the cache.
+
+### Comparison with 1b19ca8
+
+Each build ran in a fresh process on the Ryzen 7 7840HS and RTX 4060 Laptop, using Heretic IQ3_XXS with BF16 per-layer embeddings. Use the same three local prompts with `python bench_decode.py first.gguf second.gguf tokenizer_dir --threads 4 --tokens 128 --gpu-dense 2048 --gpu-cache 4096 --mtp 1`. All ten full-attention layers used the new device path.
+
+| Prompt | Previous tok/s | GPU attention tok/s | Previous first / total s | GPU first / total s | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|
+| B-tree | 8.602 | 9.500 | 6.332 / 21.101 | 6.096 / 19.470 | 55 / 71 |
+| Linked lists | 9.660 | 10.553 | 2.152 / 15.304 | 1.997 / 14.037 | 61 / 66 |
+| Story | 7.848 | 8.604 | 2.381 / 18.569 | 2.107 / 16.872 | 43 / 83 |
+
+Median local decode increased from 8.602 to 9.500 tokens/s (+10.4%). All three SHA-256 hashes of the generated token IDs matched. The new build ran first. Clock speeds, temperature and OS page cache were uncontrolled. This single pass excludes HTTP and cannot establish parity with [PolyStrata streaming results](COMPARISON.md).

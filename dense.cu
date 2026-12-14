@@ -2,6 +2,7 @@
 #include "iq_layout.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #define EXPORT extern "C" __declspec(dllexport)
 constexpr int maxcols = 8192, maxrows = 248320;
 struct Dense {
@@ -16,6 +17,8 @@ __device__ float halfscale(const uint8_t *p) {
 }
 template <int kind> __device__ float unpack(const uint8_t *p, int i) {
   int g = i / 32, lane = i % 32;
+  if (kind == 512)
+    return __uint_as_float(unsigned(u16(p + 2 * i)) << 16);
   if (kind == 34)
     return halfscale(p) * (int8_t)p[2 + i];
   if (kind == 210) {
@@ -139,6 +142,7 @@ static bool launch(Store *s, Matrix w, int count, float *out) {
     LAUNCH(144);
     LAUNCH(176);
     LAUNCH(210);
+    LAUNCH(512);
   default:
     return 0;
   }
@@ -262,15 +266,125 @@ __global__ void read_hc(Dense *d, const float *logits) {
   d->x[i] = d->y[i] = v * 0.25f;
 }
 
+// Query heads are interleaved with their gates. Eight queries share a KV head.
+// Cache rows contain K0, K1, V0, V1 at the absolute position.
+__global__ void attention_inputs(float *qkv, float *cache, const float *params,
+                                 int count, int start) {
+  int t = blockIdx.x / 18, h = blockIdx.x % 18, i = threadIdx.x;
+  bool key = h >= 16;
+  float *q = key ? qkv + count * 8192 + t * 512 + (h - 16) * 256
+                 : qkv + t * 8192 + h * 512;
+  __shared__ float a[256];
+  float x = q[i];
+  a[i] = x * x;
+  __syncthreads();
+  for (int step = 128; step; step /= 2) {
+    if (i < step)
+      a[i] += a[i + step];
+    __syncthreads();
+  }
+  float denom = sqrtf(a[0] / 256.f + 1e-6f);
+  __syncthreads();
+  a[i] = (x / denom) * params[(key ? 256 : 0) + i];
+  __syncthreads();
+  float r = a[i];
+  if (i < 64) {
+    int j = i % 32;
+    float angle = (start + t) * powf(10000000.f, -j / 32.f);
+    float s, c;
+    sincosf(angle, &s, &c);
+    r = i < 32 ? r * c - a[i + 32] * s : r * c + a[i - 32] * s;
+  }
+  if (key) {
+    int col = (h - 16) * 256 + i;
+    float *row = cache + (start + t) * 1024;
+    row[col] = r;
+    row[512 + col] = qkv[count * (8192 + 512) + t * 512 + col];
+  } else
+    q[i] = r;
+}
+
+__global__ void attention_scores(const float *qkv, const float *cache,
+                                 float *scores, int start) {
+  int row = blockIdx.y, t = row / 16, h = row % 16;
+  int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (i > start + t)
+    return;
+  const float *q = qkv + row * 512;
+  const float *k = cache + i * 1024 + (h / 8) * 256;
+  float dot = 0;
+  for (int j = lane; j < 256; j += 32)
+    dot += q[j] * k[j];
+  for (int j = 16; j; j /= 2)
+    dot += __shfl_down_sync(0xffffffff, dot, j);
+  if (!lane)
+    scores[row * 2048 + i] = dot / 16.f;
+}
+
+__global__ void attention_values(Dense *d, const float *qkv, const float *cache,
+                                 const float *scores, int start) {
+  int row = blockIdx.x, tid = threadIdx.x, len = start + row / 16 + 1;
+  const float *src = scores + row * 2048;
+  __shared__ float prob[2048], reduce[256];
+  float mx = -CUDART_INF_F;
+  for (int j = tid; j < len; j += 256)
+    mx = fmaxf(mx, src[j]);
+  reduce[tid] = mx;
+  __syncthreads();
+  for (int step = 128; step; step /= 2) {
+    if (tid < step)
+      reduce[tid] = fmaxf(reduce[tid], reduce[tid + step]);
+    __syncthreads();
+  }
+  mx = reduce[0];
+  float sum = 0;
+  for (int j = tid; j < len; j += 256) {
+    prob[j] = expf(src[j] - mx);
+    sum += prob[j];
+  }
+  __syncthreads();
+  reduce[tid] = sum;
+  __syncthreads();
+  for (int step = 128; step; step /= 2) {
+    if (tid < step)
+      reduce[tid] += reduce[tid + step];
+    __syncthreads();
+  }
+  const float *v = cache + 512 + (row % 16 / 8) * 256 + tid;
+  float y = 0;
+  for (int j = 0; j < len; ++j)
+    y += prob[j] * v[j * 1024];
+  d->x[row * 256 + tid] =
+      (y / reduce[0]) * hc_sigmoid(qkv[row * 512 + 256 + tid]);
+}
+
+EXPORT int dense_download(Store *s, size_t offset, size_t len, float *dst) {
+  if (!s || !dst || offset > s->size || len > s->size - offset)
+    return 0;
+  return cudaMemcpyAsync(dst, s->pool + offset, len, cudaMemcpyDeviceToHost,
+                         s->stream) == cudaSuccess &&
+         cudaStreamSynchronize(s->stream) == cudaSuccess;
+}
+
 // Fixed layout: down, up, then optional attention projections.
 // Output packs the mixed vector, four injection scales, then projections.
-EXPORT int dense_mixer(Store *s, const Matrix *w, int n, size_t params,
-                       int count, const float *h, float *out) {
-  if (!s || !w || !h || !out || count < 1 || count > 4 || n < 2 || n > 5 ||
+EXPORT int dense_mixer_v2(Store *s, const Matrix *w, int n, size_t params,
+                          int count, const float *h, float *out, size_t attn,
+                          int start) {
+  if (!s || !w || !h || !out || count < 1 || count > 4 || n < 2 || n > 6 ||
       params % 4 || params > s->size ||
       5 * 8192 * sizeof(float) > s->size - params || w[0].cols != 8192 ||
       w[0].rows != 256 || w[1].cols != 256 || w[1].rows != 8192)
     return 0;
+  bool full = n == 6;
+  if (full &&
+      (start < 0 || start > 2048 - count || attn % 4 || attn > s->size ||
+       (512 + 2048 * 1024) * sizeof(float) > s->size - attn ||
+       w[2].rows != 8192 || w[3].rows != 512 || w[4].rows != 512 ||
+       w[5].cols != 4096 || w[5].rows != 2048 || !valid(s, w[5])))
+    return 0;
+  if (full)
+    --n;
   int width = 2052;
   for (int i = 0; i < n; ++i) {
     if (!valid(s, w[i]))
@@ -306,6 +420,20 @@ EXPORT int dense_mixer(Store *s, const Matrix *w, int n, size_t params,
   for (int i = 2; ok && i < n; ++i) {
     ok = launch(s, w[i], count, tmp);
     tmp += count * w[i].rows;
+  }
+  if (ok && full) {
+    float *qkv = d->y + count * 2052;
+    float *params_attn = reinterpret_cast<float *>(s->pool + attn);
+    float *cache = params_attn + 512;
+    float *scores = tmp;
+    attention_inputs<<<18 * count, 256, 0, s->stream>>>(qkv, cache, params_attn,
+                                                        count, start);
+    attention_scores<<<dim3((start + count + 7) / 8, count * 16), 256, 0,
+                       s->stream>>>(qkv, cache, scores, start);
+    attention_values<<<count * 16, 256, 0, s->stream>>>(d, qkv, cache, scores,
+                                                        start);
+    ok = cudaGetLastError() == cudaSuccess && launch(s, w[5], count, qkv);
+    width = 2052 + 2048;
   }
   bytes = count * width * sizeof(float);
   ok = ok && cudaMemcpyAsync(s->output, d->y, bytes, cudaMemcpyDeviceToHost,

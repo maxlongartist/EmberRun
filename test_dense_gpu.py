@@ -113,3 +113,82 @@ class TestDenseGPU(unittest.TestCase):
         self.assertIsNone(Mixer.place(store, norm, down, up, inject[:2]))
         store.close()
         self.assertRaises(ValueError, mixer, h)
+
+    @unittest.skipUnless(os.getenv("EMBER_TEST_DENSE") == "1", "Requires CUDA")
+    def test_device_attention(self):
+        from dense_gpu import Mixer
+        from packed import project
+        from qwen import Decoder
+
+        rng = np.random.default_rng(549)
+        store = DenseStore(52)
+        self.addCleanup(store.close)
+
+        def put(rows, cols):
+            t = matrix(rng, "Q8_0", 34)
+            a = rng.integers(0, 256, (rows, cols // 32, 34), dtype="u1")
+            a[:, :, :2] = [0, 10]
+            t.data = a.reshape(rows, -1)
+            return store.place(PackedMatrix(t))
+
+        def bf16():
+            a = rng.standard_normal((512, 2048), dtype="f4") / 40
+            b = (a.view("u4") >> 16).astype("<u2")
+            return store.place_bf16(b.view("u1")), (b.astype("u4") << 16).view("f4")
+
+        down, up = put(256, 8192), put(8192, 256)
+        norm = np.ones(8192, "f4")
+        inject = np.zeros((4, 8192), "f4")
+        q, out = put(8192, 2048), put(2048, 4096)
+        k, kh = bf16()
+        v, vh = bf16()
+        qn = rng.standard_normal(256, dtype="f4")
+        kn = rng.standard_normal(256, dtype="f4")
+        mixer = Mixer.place(store, norm, down, up, inject, (q, k, v), (out, qn, kn))
+        self.assertIsNotNone(mixer.cache)
+        ref = Decoder.__new__(Decoder)
+        ref.reset()
+        ref.store = None
+        weights = {"q": q, "k": kh, "v": vh, "output": out, "q_norm": qn, "k_norm": kn}
+        ref.weight = lambda name: weights[name.split("attn_")[1].split(".")[0]]
+
+        def check(h, pos):
+            x, _, (y,) = mixer(h, pos)
+            for w, host in ((k, kh), (v, vh)):
+                z = project(host, x)
+                self.assertLess(
+                    np.linalg.norm(w.batch(x) - z) / np.linalg.norm(z), 1e-6
+                )
+            expected = ref.attention(x, 3, start=pos)
+            self.assertLess(
+                np.linalg.norm(y - expected) / np.linalg.norm(expected), 2e-5
+            )
+            return y
+
+        def rows(n):
+            return rng.standard_normal((n, 4, 2048), dtype="f4")
+
+        self.assertRaises(ValueError, mixer, rows(1), 1)
+        check(rows(4), 0)
+        prefix = mixer.snapshot(4)
+        continuation = rows(2)
+        expected = check(continuation, 4)
+        check(rows(3), 4)
+        check(rows(1), 0)
+        mixer.restore(prefix)
+        ref.kv[3][:, :, :4] = prefix
+        np.testing.assert_array_equal(check(continuation, 4), expected)
+        full = rng.standard_normal((2, 2, 2048, 256), dtype="f4") / 4
+        mixer.restore(full)
+        ref.kv[3] = full.copy()
+        check(rows(4), 2044)
+        self.assertRaises(ValueError, mixer, rows(1), 2048)
+        # Constrain the remaining budget to just the mixer parameters.
+        store.size = store.used + 5 * 8192 * 4
+        partial = Mixer.place(store, norm, down, up, inject, (q, k, v), (out, qn, kn))
+        self.assertIsNone(partial.cache)
+        mixed, _, parts = partial(rows(2))
+        for w, part in zip((q, k, v), parts, strict=True):
+            np.testing.assert_array_equal(part, w.batch(mixed))
+        self.assertIsNone(store.place_bf16(np.empty((512, 4096), dtype="u1")))
+        self.assertLessEqual(store.used, store.size)

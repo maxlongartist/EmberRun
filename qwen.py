@@ -141,9 +141,12 @@ class Decoder:
         ]
         self.dense = {}
         self.mixers = {}
+        self.device_attention = {}
         self.reset()
 
     def reset(self):
+        for mixer in getattr(self, "device_attention", {}).values():
+            mixer.valid = 0
         self.history = []
         self.last_streams = None
         self.checkpoints = []
@@ -157,6 +160,8 @@ class Decoder:
         # Omit unused KV slots. Speculative snapshots live only within a step.
         size = len(self.history)
         keys = {i: a[:, :, :size].copy() for i, a in self.kv.items()}
+        for i, mixer in getattr(self, "device_attention", {}).items():
+            keys[i] = mixer.snapshot(size)
         return (
             self.history.copy(),
             self.ple.copy(),
@@ -167,10 +172,24 @@ class Decoder:
 
     def restore(self, prefix):
         self.history, self.ple, self.conv, self.state, self.kv = deepcopy(prefix)
+        for i, mixer in getattr(self, "device_attention", {}).items():
+            if self.history:
+                mixer.restore(self.kv.pop(i))
+            else:
+                mixer.valid = 0
 
     def weight(self, name):
         if name not in self.dense:
             t = self.t[name]
+            if (
+                self.store
+                and name.endswith((".attn_k.weight", ".attn_v.weight"))
+                and t.tensor_type.name == "BF16"
+            ):
+                matrix = self.store.place_bf16(t.data)
+                if matrix is not None:
+                    self.dense[name] = matrix
+                    return matrix
             if (
                 self.compact
                 and t.data.ndim == 2
@@ -242,9 +261,17 @@ class Decoder:
                         self.weight(prefix + "attn_" + name + ".weight")
                         for name in names
                     ),
+                    attention=tuple(
+                        self.weight(prefix + "attn_" + name + ".weight")
+                        for name in ("output", "q_norm", "k_norm")
+                    )
+                    if len(names) == 3
+                    else None,
                 )
+                if self.mixers[key] and self.mixers[key].cache is not None:
+                    self.device_attention[i] = self.mixers[key]
             if self.mixers[key]:
-                return self.mixers[key](h)
+                return self.mixers[key](h, len(self.history) - len(h))
         return (*self.mix(h, p), None)
 
     def recurrent(self, x, i, projected=None):
@@ -370,11 +397,12 @@ class Decoder:
                     [self.remember_lookup(row, start + j, j) for j, row in enumerate(h)]
                 )
             x, inject, projected = self.layer_mix(h, i, True)
-            y = (
-                self.attention(x, i, projected=projected)
-                if i % 4 == 3
-                else self.recurrent(x, i, projected)
-            )
+            if i in self.device_attention:
+                y = projected[0]
+            elif i % 4 == 3:
+                y = self.attention(x, i, projected=projected)
+            else:
+                y = self.recurrent(x, i, projected)
             h += inject * y[:, None, :]
             x, inject, _ = self.layer_mix(h, i, False)
             y, _ = self.moe.forward_batch(i, x, pool)

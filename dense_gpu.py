@@ -2,6 +2,7 @@
 
 import ctypes as ct
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -34,7 +35,7 @@ class DenseStore:
             [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
         lib.dense_group.restype = ct.c_int
-        lib.dense_mixer.argtypes = [
+        lib.dense_mixer_v2.argtypes = [
             ct.c_void_p,
             ct.POINTER(_Matrix),
             ct.c_int,
@@ -42,12 +43,27 @@ class DenseStore:
             ct.c_int,
             ct.c_void_p,
             ct.c_void_p,
+            ct.c_size_t,
+            ct.c_int,
         ]
-        lib.dense_mixer.restype = ct.c_int
+        lib.dense_download.argtypes = lib.dense_upload.argtypes
+        lib.dense_download.restype = ct.c_int
+        lib.dense_mixer_v2.restype = ct.c_int
         self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
             raise RuntimeError("Insufficient GPU memory for dense store")
+
+    def place_bf16(self, data):
+        if (
+            data.shape != (512, 4096)
+            or data.dtype != np.uint8
+            or not data.flags.c_contiguous
+        ):
+            raise ValueError("Expected BF16 attention weights")
+        if data.nbytes > self.size - self.used:
+            return None
+        return self._upload(SimpleNamespace(rows=512, cols=2048, kind=512, data=data))
 
     def place(self, w):
         if (
@@ -57,6 +73,9 @@ class DenseStore:
             or w.data.nbytes > self.size - self.used
         ):
             return w
+        return self._upload(w)
+
+    def _upload(self, w):
         if not self.handle or not self.lib.dense_upload(
             self.handle, self.used, w.data.nbytes, w.data.ctypes.data
         ):
@@ -137,7 +156,9 @@ class Mixer:
     """One resident hyper-connection, optionally followed by QKV projections."""
 
     @classmethod
-    def place(cls, store, norm, down, up, inject, following=()):
+    def place(cls, store, norm, down, up, inject, following=(), attention=None):
+        if len(following) > 3:
+            raise ValueError("Too many mixer projections")
         if not all(
             isinstance(w, DeviceMatrix) and w.store is store for w in (down, up)
         ):
@@ -161,17 +182,64 @@ class Mixer:
         ):
             raise RuntimeError("Mixer parameter upload failed")
         store.used = start + data.nbytes
-        return cls(store, start, (down, up, *following))
+        cache = None
+        if attention is not None and len(following) == 3:
+            out, qnorm, knorm = attention
+            if (
+                isinstance(out, DeviceMatrix)
+                and out.store is store
+                and store.size - store.used >= 8192 * 1024 + 2048
+            ):
+                if qnorm.shape != (256,) or knorm.shape != (256,):
+                    raise ValueError("Expected attention normalization vectors")
+                params = np.concatenate((qnorm, knorm), dtype=np.float32)
+                cache = store.used
+                if not store.lib.dense_upload(
+                    store.handle, cache, params.nbytes, params.ctypes.data
+                ):
+                    raise RuntimeError("Attention parameter upload failed")
+                store.used += params.nbytes + 8192 * 1024
+                following = (*following, out)
+        return cls(store, start, (down, up, *following), cache)
 
-    def __init__(self, store, start, weights):
+    def __init__(self, store, start, weights, cache):
+        self.cache = cache
+        self.valid = 0
         self.store = store
         self.start = start
         self.desc = (_Matrix * len(weights))(
             *(_Matrix(w.offset, w.kind, w.rows, w.cols) for w in weights)
         )
-        self.widths = [w.rows for w in weights[2:]]
+        self.widths = [2048] if cache is not None else [w.rows for w in weights[2:]]
 
-    def __call__(self, h):
+    def snapshot(self, count):
+        if self.cache is None or not self.store.handle or not 0 <= count <= self.valid:
+            raise ValueError("Invalid attention snapshot")
+        data = np.empty((count, 2, 2, 256), dtype="f4")
+        if count and not self.store.lib.dense_download(
+            self.store.handle, self.cache + 2048, data.nbytes, data.ctypes.data
+        ):
+            raise RuntimeError("Could not save attention cache")
+        return data.transpose(1, 2, 0, 3)
+
+    def restore(self, data):
+        if (
+            self.cache is None
+            or not self.store.handle
+            or data.ndim != 4
+            or data.shape[:2] != (2, 2)
+            or data.shape[3] != 256
+            or data.shape[2] > 2048
+        ):
+            raise ValueError("Invalid attention snapshot")
+        rows = np.ascontiguousarray(data.transpose(2, 0, 1, 3), dtype="f4")
+        if len(rows) and not self.store.lib.dense_upload(
+            self.store.handle, self.cache + 2048, rows.nbytes, rows.ctypes.data
+        ):
+            raise RuntimeError("Could not restore attention cache")
+        self.valid = len(rows)
+
+    def __call__(self, h, position=0):
         if (
             not self.store.handle
             or h.ndim != 3
@@ -181,8 +249,12 @@ class Mixer:
             raise ValueError("Expected one to four residual rows and an open store")
         h = np.ascontiguousarray(h, dtype=np.float32)
         n = len(h)
+        if self.cache is not None and (
+            not 0 <= position <= self.valid or position + n > 2048
+        ):
+            raise ValueError("Invalid attention position")
         out = np.empty(n * (2052 + sum(self.widths)), dtype=np.float32)
-        if not self.store.lib.dense_mixer(
+        if not self.store.lib.dense_mixer_v2(
             self.store.handle,
             self.desc,
             len(self.desc),
@@ -190,8 +262,12 @@ class Mixer:
             n,
             h.ctypes.data,
             out.ctypes.data,
+            self.cache or 0,
+            position,
         ):
             raise RuntimeError("CUDA mixer failed")
+        if self.cache is not None:
+            self.valid = position + n
         x = out[: n * 2048].reshape(n, 2048)
         inject = out[n * 2048 : n * 2052].reshape(n, 4, 1)
         pos = n * 2052
