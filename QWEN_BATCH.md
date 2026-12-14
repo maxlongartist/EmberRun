@@ -41,7 +41,7 @@ python server.py --qwen first.gguf second.gguf tokenizer_dir --threads 4 --gpu-d
 ```
 
 - `--gpu-dense` reserves 1–4096 MiB for eligible packed matrices. The output projection gets priority. Matrices that do not fit stay on CPU. Use this separately from the split-head option.
-- `--gpu-cache` accepts 2–12288 MiB for routed experts and enables CUDA expert evaluation. Zero disables residency. The cache protects all experts in the current batch and halves frequency counters every 2,048 layer calls. The dashboard and `/stats` report hit and miss counts, allocated weight bytes and cumulative expert upload bytes.
+- `--gpu-cache` accepts 2–12288 MiB for routed experts and enables CUDA expert evaluation. Zero disables residency. Each packed size has a least-recently-used queue. Every expert needed by the current batch is protected, including hits later in the batch. If all slots are protected, additional weights stream through temporary staging. The dashboard and `/stats` report hit and miss counts, allocated weight bytes and cumulative expert upload bytes.
 - Both options default to zero. If allocation fails, reduce the budgets or omit both flags for CPU mode.
 
 [Strata's variable-size expert cache](https://github.com/Niko1221/Strata/blob/53f58154dc32c889d34be7ccd2a0985fc4fa97c7/engine/src/core/expert_cache.cpp#L704) inspired the layout. EmberRun groups layers by the combined packed size of gate, up and down weights. Slots start on 4 KiB boundaries. Each layer contributes an equal slot count before spare space is distributed. Layers of the same size share a pool. Budgets below one full round use a single pool of maximum-size slots. This is an independent implementation.
@@ -196,3 +196,23 @@ The same RTX 4060 Laptop, Heretic model, prompts and command as the attention te
 | Story | 8.403 | 9.948 | 2.227 / 17.348 | 1.906 / 14.672 | 43 / 83 |
 
 Median decode rose 15.4% from 9.210 to 10.628 tokens/s. Including prompt processing, median throughput rose from 7.38 to 8.72 tokens/s. All three 128-token sequences matched by SHA-256 and draft counts were unchanged. Different reduction orders can affect other prompts. This single pass excludes HTTP and model loading. Run order, thermals and page cache can affect results. A new matched streaming test is still needed for [PolyStrata](COMPARISON.md).
+
+## Expert cache locality
+
+On the three 128-token prompts, the routed and shared expert sublayer accounted for 17.62 of 35.41 seconds spent advancing the decoder in a separate instrumented run of `3a0ac2e`. This includes routing, transfers, GPU work and synchronization. These timings overlap with nested calls and should not be added to them.
+
+Replaying the same expert IDs showed that hot weights were being evicted from small groups even when colder slots existed elsewhere in the same size pool. A single LRU queue per size can reuse any unprotected slot in that pool. The CUDA upload format, slot count and memory budget are unchanged.
+
+Run `python bench_decode.py first.gguf second.gguf tokenizer_dir --threads 4 --tokens 128 --gpu-dense 2048 --gpu-cache 4096 --mtp 1` from a fresh process. Compare `request_cache` for individual prompts and `cumulative_cache` for the whole run. Both include prefill. The transferred counter measures packed expert weight bytes scheduled for upload and excludes other PCIe traffic.
+
+On the same RTX 4060 Laptop and Heretic IQ3_XXS model with BF16 per-layer embeddings, the LRU build ran first and `3a0ac2e` second. Each used a fresh process with 3,632 slots.
+
+| Prompt | Previous tok/s | LRU tok/s | Previous first / total s | LRU first / total s |
+|---|---:|---:|---:|---:|
+| B-tree | 11.035 | 11.793 | 5.645 / 17.154 | 5.612 / 16.381 |
+| Linked lists | 11.925 | 13.002 | 1.811 / 12.461 | 1.719 / 11.486 |
+| Story | 9.849 | 11.084 | 1.902 / 14.797 | 1.787 / 13.245 |
+
+The hit rate rose from 80.64% to 89.94% across 176,960 expert jobs. Packed uploads fell from 40.24 to 20.73 GB (−48.5%). Median decode rose from 11.035 to 11.793 tokens/s (+6.9%). Median throughput including prompt processing rose from 8.65 to 9.66 tokens/s (+11.7%). All three generated token hashes and draft acceptance counts matched.
+
+These are local measurements without model loading or HTTP. The prompts also informed cache selection, so the gains need validation on other workloads. The single pass did not control clock speeds, temperature or OS page cache. See the earlier [streaming comparison](COMPARISON.md) for the separate PolyStrata test.

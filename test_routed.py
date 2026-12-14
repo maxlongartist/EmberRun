@@ -78,9 +78,7 @@ class ResidencyTests(unittest.TestCase):
         cache = Residency(4096, sizes)
         self.assertGreater(cache.slots, Residency(4096).slots)
         spans = sorted(
-            (base, base + n * count)
-            for n, groups in cache.groups.items()
-            for base, count, _ in groups
+            (base, base + n * count) for n, (base, count, _) in cache.groups.items()
         )
         self.assertEqual(spans[-1][1], cache.bytes)
         self.assertLessEqual(cache.bytes, 4096 << 20)
@@ -92,6 +90,23 @@ class ResidencyTests(unittest.TestCase):
             self.assertEqual(-load - 2, hit)
             self.assertLessEqual(int(hit) * 4096 + size, cache.bytes)
         self.assertRaises(ValueError, cache.plan, [0], sizes[1])
+
+    def test_lru_reuses_coldest_unprotected_slot(self):
+        from routed import SLOT_BYTES, Residency
+
+        cache = Residency(8)
+        self.assertEqual(cache.slots, 6)
+        slots = -cache.plan(list(range(6)), SLOT_BYTES) - 2
+        # Key 0 was just used. Key 1 is the oldest but needed later in
+        # the same launch. A repeated miss must reuse its first upload.
+        cache.plan([0], SLOT_BYTES)
+        plan = cache.plan([6, 1, 6, 7], SLOT_BYTES)
+        self.assertEqual(
+            plan.tolist(), [-slots[2] - 2, slots[1], slots[2], -slots[3] - 2]
+        )
+        self.assertEqual(cache.hits, 3)
+        self.assertEqual(cache.transferred, 8 * SLOT_BYTES)
+        self.assertEqual(cache.plan([8], SLOT_BYTES)[0], -slots[4] - 2)
 
     def test_eviction_and_protection(self):
         from routed import SLOT_BYTES, Residency
@@ -227,3 +242,17 @@ class IndexedExperts(unittest.TestCase):
         model.gpu.begin.assert_called_once()
         model.gpu.finish.assert_called_once()
         self.assertEqual(model.cache.misses, 0)
+
+
+class CacheMetrics(unittest.TestCase):
+    def test_request_counters(self):
+        from bench_decode import request_cache
+
+        before = {"hits": 98, "misses": 11, "transferred": 4096, "slots": 8}
+        after = {"hits": 104, "misses": 13, "transferred": 12288, "slots": 8}
+        self.assertIsNone(request_cache(None, None))
+        self.assertIsNone(request_cache(before, before)["hit_rate"])
+        self.assertEqual(
+            request_cache(before, after),
+            {"hits": 6, "misses": 2, "transferred": 8192, "hit_rate": 0.75},
+        )

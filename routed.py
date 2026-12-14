@@ -1,6 +1,7 @@
 """Optional CUDA evaluation of the eight selected Qwen4 experts per token."""
 
 import ctypes as ct
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ EXPERTS = 40 * 256
 
 
 class Residency:
-    """Four-way frequency cache. Never replace a row used by this launch."""
+    """One LRU queue per packed size. Never replace a row used by this launch."""
 
     def __init__(self, mib, sizes=None):
         if type(mib) != int or mib < 0 or mib == 1 or mib > 12288:
@@ -39,12 +40,9 @@ class Residency:
         self.groups = {}
         offset = 0
         for n, count in counts.items():
-            self.groups[n] = [
-                (offset + i * n, min(4, count - i), {}) for i in range(0, count, 4)
-            ]
+            self.groups[n] = (offset, count, OrderedDict())
             offset += n * count
-        self.frequency = [0] * EXPERTS
-        self.calls = self.hits = self.misses = self.transferred = 0
+        self.hits = self.misses = self.transferred = 0
 
     def plan(self, keys, size):
         if not self.slots:
@@ -56,18 +54,15 @@ class Residency:
         stride = self.sizes[keys[0] // 256]
         if size > stride or any(self.sizes[k // 256] != stride for k in keys):
             raise ValueError("Expert does not fit its cache pool")
-        buckets = self.groups[stride]
-        self.calls += 1
-        if self.calls % 2048 == 0:
-            self.frequency = [x // 2 for x in self.frequency]
+        base, capacity, members = self.groups[stride]
+        # Reserve even hits that appear later in the launch. CUDA consumes
+        # all entries together after the uploads, in the original job order.
         protected = set(keys)
         plan = []
         for key in keys:
-            self.frequency[key] += 1
-            group = ((key * 2654435761) & 0xFFFFFFFF) % len(buckets)
-            base, capacity, members = buckets[group]
             if key in members:
                 self.hits += 1
+                members.move_to_end(key)
                 plan.append(members[key])
                 continue
             self.misses += 1
@@ -75,12 +70,8 @@ class Residency:
             if len(members) < capacity:
                 slot = (base + len(members) * stride) // 4096
             else:
-                victim = min(
-                    (k for k in members if k not in protected),
-                    key=self.frequency.__getitem__,
-                    default=None,
-                )
-                if victim is None or self.frequency[victim] >= self.frequency[key]:
+                victim = next((k for k in members if k not in protected), None)
+                if victim is None:
                     plan.append(-1)
                     continue
                 slot = members.pop(victim)

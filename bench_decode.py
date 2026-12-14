@@ -10,11 +10,23 @@ import time
 from bench_chat import PROMPTS
 
 
+def request_cache(before, after):
+    """Count expert jobs and packed uploads for one request, including prefill."""
+    if after is None:
+        return None
+    counts = {k: after[k] - before[k] for k in ("hits", "misses", "transferred")}
+    jobs = counts["hits"] + counts["misses"]
+    counts["hit_rate"] = round(counts["hits"] / jobs, 6) if jobs else None
+    return counts
+
+
 def measure(engine, prompt, tokens):
     ids = engine.message_ids(prompt)
+    before = engine.cache_stats()
     start = time.perf_counter()
     out, first, speed = engine.generate(ids, tokens)
     elapsed = time.perf_counter() - start
+    after = engine.cache_stats()
     digest = hashlib.sha256(struct.pack(f"<{len(out)}i", *out)).hexdigest()
     return {
         "input": len(ids),
@@ -28,7 +40,8 @@ def measure(engine, prompt, tokens):
         "proposed": engine.proposed,
         "cuda_attention_layers": len(engine.model.device_attention),
         "cuda_recurrent_layers": len(engine.model.device_recurrent),
-        "cumulative_cache": engine.cache_stats(),
+        "request_cache": request_cache(before, after),
+        "cumulative_cache": after,
     }
 
 
