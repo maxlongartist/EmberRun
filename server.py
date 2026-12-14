@@ -117,7 +117,12 @@ class Chat(BaseHTTPRequestHandler):
             )
         try:
             result = generate(
-                ids, self.server.budget, n, MODELS[model], self.server.model_path
+                ids,
+                self.server.budget,
+                n,
+                MODELS[model],
+                self.server.model_path,
+                self.server.threads,
             )[0]
         except (OSError, RuntimeError):
             return self.error(500, "Decoder failed")
@@ -146,6 +151,7 @@ class Chat(BaseHTTPRequestHandler):
 
 class LocalServer(HTTPServer):
     model_path = None
+    threads = 1
 
     def get_request(self):
         conn, address = super().get_request()
@@ -155,6 +161,7 @@ class LocalServer(HTTPServer):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--threads", type=int, default=1, choices=range(1, 9))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--resident", type=int, default=32, choices=range(131), metavar="MiB"
@@ -169,5 +176,6 @@ if __name__ == "__main__":
         parser.error("Pack a model first")
     with LocalServer(("127.0.0.1", args.port), Chat) as http:
         http.budget = args.resident
+        http.threads = args.threads
         print("Listening on", http.server_address, flush=True)
         http.serve_forever()

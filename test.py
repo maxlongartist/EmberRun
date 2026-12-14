@@ -13,6 +13,8 @@ class Engine(unittest.TestCase):
     def check_quant(self, ids, quant):
         expected = generate(ids, 130, 10, quant)[0]
         self.assertIn("Paris", tok.decode(expected))
+        for n in (2, 4):
+            self.assertEqual(generate(ids, 130, 10, quant, threads=n)[0], expected)
         for b in [0, 1, 27, 32, 129]:
             self.assertEqual(generate(ids, b, 10, quant)[0], expected)
 

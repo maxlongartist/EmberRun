@@ -1,6 +1,8 @@
 # EmberRun
 
-**CPU inference for SmolLM2-135M-Instruct with a configurable resident weight budget.** A single-threaded C11 decoder runs the transformer. Python loads checkpoints, tokenizes prompts and provides a local chat endpoint. No GPU or PyTorch is required for generation.
+**CPU inference for SmolLM2-135M-Instruct with a configurable resident weight budget.** A C11 decoder with optional parallel matrix kernels runs the transformer. Python loads checkpoints, tokenizes prompts and provides a local chat endpoint. No GPU or PyTorch is required for generation.
+
+**CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
 ## Checkpoint support
 
@@ -23,7 +25,7 @@ Use Python 3.12 and a little-endian CPU. From the checkout on macOS or Linux, bu
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
-cc -std=c11 -O3 -ffast-math ember.c -lm -o ember
+cc -std=c11 -pthread -O3 -ffp-contract=off ember.c -lm -o ember
 mkdir -p weights
 base=https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main
 curl -fLsS "$base/tokenizer.json" -o weights/tokenizer.json
@@ -66,7 +68,7 @@ python run.py --quant q4 --resident 32 --tokens 24
 Use a Python environment named `env` with the same requirements and weights layout. For x86-64-v3 compatible machines the tested cross-build used Zig.
 
 ```powershell
-zig cc -target x86_64-windows-gnu -march=x86_64_v3 -O3 -ffast-math ember.c -o ember.exe
+zig cc -target x86_64-windows-gnu -march=x86_64_v3 -O3 -ffp-contract=off ember.c -o ember.exe
 .\EmberRun.cmd --model weights/test.gguf --resident 32
 .\EmberRun.cmd --model weights/mlx --resident 130
 ```
@@ -81,19 +83,11 @@ curl http://127.0.0.1:8765/v1/chat/completions \
   -d '{"model":"smollm2-135m-q8","messages":[{"role":"user","content":"Explain gravity."}],"max_tokens":48}'
 ```
 
-## Results
+## Precision and memory
 
-Median of three launches per budget using the original BF16 source packed to Q8. The prompt asks for the capital of France, with 16 input and 24 output tokens. TTFT includes decoder startup and prompt processing. Decode measures 23 tokens after the first. Neither measure includes Python startup, checkpoint import or tokenization. The OS may cache the full file. These are short, warm runs.
+**Start with Q8.** Q4 cuts packed weight size from 129.2 to 80.3 MiB. On the original 16-input, 24-output France prompt, Q4 reduced logical reads from 3.98 to 1.98 GB with 32 MiB of resident weights. The OS may cache the entire file.
 
-| Weight budget | Windows TTFT | Windows decode | Apple M4 Max decode |
-|---|---:|---:|---:|
-| Stream all | 0.505 s | 25.06 tok/s | 66.16 tok/s |
-| 32 MiB | 0.488 s | 31.50 tok/s | 104.82 tok/s |
-| 130 MiB | 0.158 s | 106.03 tok/s | 419.66 tok/s |
-
-**Use Q8 when possible.** Q4 reduces packed weight size from 129.2 to 80.3 MiB. In the Mac test with a 32 MiB budget it reduced logical reads from 3.98 to 1.98 GB and decoded at 60.53 tok/s. Unpacking costs CPU time. Windows Q4 stopped at eight tokens, so its timing is excluded from the comparison.
-
-Across four prompts, Q8 matched the FP32 reference top token at 94/96 positions, Q4 at 50/96. Each comparison conditions the reference on that variant's generated prefix. This small check measures token agreement, not factual accuracy. Different CPUs can produce different text.
+Across four short prompts with the current M4 Max build, Q8 matched the FP32 reference top token at 87/96 positions and Q4 at 56/96. The previous fast-math build scored 94/96 and 50/96 respectively. Each check conditions the reference on that build's generated prefix, so the positions can differ between builds. This measures token agreement, not factual accuracy. Q4 remains experimental.
 
 ## Design and tests
 

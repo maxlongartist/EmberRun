@@ -26,13 +26,16 @@ static void fail(const char *msg) {
 
 // Resident prefix never evicted by the sequential scan through cold layers.
 static unsigned char *take(int n) {
+  static long cursor = -1;
   long pos = offset;
   offset += n;
   if (offset <= cap)
     return pool + pos;
-  if (n > (int)sizeof scratch || fseek(file, pos, SEEK_SET) ||
+  if (n > (int)sizeof scratch ||
+      (pos != cursor && fseek(file, pos, SEEK_SET)) ||
       fread(scratch, 1, n, file) != (size_t)n)
     fail("weight read failed");
+  cursor = offset;
   streamed += n;
   return scratch;
 }
@@ -50,34 +53,28 @@ static float quant(int8_t *q, const float *x, int n) {
     q[i] = (int8_t)roundf(x[i] * inv);
   return a / 127;
 }
-static int dot(const int8_t *a, const int8_t *b, int n) {
-  int sum = 0;
-  for (int i = 0; i < n; i++)
-    sum += a[i] * b[i];
-  return sum;
-}
+#include "kernels.h"
 // One FP32 scale and 16 bytes per group. Independent halves allow SIMD.
 static float dot4(const unsigned char *p, const int8_t *x, int n) {
   float sum = 0;
   for (int i = 0; i < n; i += 32, p += 20) {
-    int acc = 0;
-    for (int j = 0; j < 16; j++) {
-      int b = p[4 + j];
-      acc += ((b & 15) - 8) * x[i + j] + ((b >> 4) - 8) * x[i + j + 16];
-    }
+    int acc = group4(p + 4, x + i);
     sum += scalar(p) * acc;
   }
   return sum;
 }
+#include "workers.h"
 static void linear(float *y, const float *x, int rows, int cols) {
   int8_t q[F];
   float s = quant(q, x, cols);
+  int pitch = stride(cols);
   for (int i = 0; i < rows;) {
-    int count = rows - i < TILE ? rows - i : TILE;
-    unsigned char *p = take(count * stride(cols));
-    for (int j = 0; j < count; j++, p += stride(cols))
-      y[i++] = s * (q4 ? dot4(p, q, cols)
-                       : scalar(p) * dot(q, (int8_t *)(p + 4), cols));
+    int count = rows - i;
+    if (offset + count * pitch > cap && count > TILE)
+      count = TILE;
+    const unsigned char *p = take(count * pitch);
+    dispatch((Matrix){y + i, q, p, count, cols, s});
+    i += count;
   }
 }
 static void norm(float *y, const float *x) {
@@ -187,7 +184,8 @@ static int number(char *s, int max) {
 }
 int main(int argc, char **argv) {
   if (argc != 6 || strcmp(argv[4], "--stdin"))
-    fail("ember model_file resident_MiB new_tokens --stdin prompt_length < ids.txt");
+    fail("ember model_file resident_MiB new_tokens --stdin prompt_length < "
+         "ids.txt");
   cap = number(argv[2], 130) * 1048576L;
 
   int count = number(argv[3], 8192), prompt = number(argv[5], 8192);
@@ -214,6 +212,10 @@ int main(int argc, char **argv) {
   kv = calloc(context * L * 6, sizeof(Block));
   if (!kv || !pool || fread(pool, 1, cap, file) != (size_t)cap)
     fail("allocation/load failed");
+  char *setting = getenv("EMBER_THREADS");
+  int n = setting ? number(setting, MAX_THREADS) : 1;
+  if (!n)
+    fail("invalid worker count");
   int id = 0;
   for (int i = 0; i < context; i++) {
     if (i < prompt) {
@@ -223,6 +225,8 @@ int main(int argc, char **argv) {
       line[strcspn(line, "\r\n")] = 0;
       id = number(line, V - 1);
     }
+    if (i == 0 && cap == model_size)
+      launch(n);
     id = step(id, i, i >= prompt - 1);
     if (id >= 0) {
       printf("%d\n", id);
@@ -233,6 +237,7 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "resident=%ld kv=%zu tile=%zu file_reads=%.0f bytes\n", cap,
           context * L * 6 * sizeof(Block), sizeof scratch, (double)streamed);
+  shutdown_workers();
   free(kv);
   free(pool);
   fclose(file);
