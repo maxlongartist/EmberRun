@@ -1,0 +1,9 @@
+.venv/
+env/
+weights/
+__pycache__/
+ember
+*.exe
+*.pdb
+*.obj
+.DS_Store
