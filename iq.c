@@ -3,6 +3,9 @@
 #include <stdint.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(EMBER_SCALAR)
+#include <arm_neon.h>
+#define EMBER_NEON 1
 #endif
 #include <string.h>
 #ifdef _WIN32
@@ -22,6 +25,9 @@ static inline float block_dot(int kind, const uint8_t *p, const float *x,
   unsigned bits = iq_scale_bits(kind, p);
 #if defined(__AVX2__)
   __m256 acc = _mm256_setzero_ps();
+#elif defined(EMBER_NEON)
+  float32x4_t lower = vdupq_n_f32(0), upper = vdupq_n_f32(0);
+  const uint32x4_t lo_bits = {1, 2, 4, 8}, hi_bits = {16, 32, 64, 128};
 #else
   float result = 0;
 #endif
@@ -42,6 +48,14 @@ static inline float block_dot(int kind, const uint8_t *p, const float *x,
                                                  _mm256_set1_ps(-0.0f)));
     __m256 scaled = _mm256_mul_ps(values, _mm256_set1_ps(factor));
     acc = _mm256_add_ps(acc, _mm256_mul_ps(scaled, _mm256_loadu_ps(x + 8 * j)));
+#elif defined(EMBER_NEON)
+    float32x4_t lo = vaddq_f32(vld1q_f32(a), vdupq_n_f32(delta));
+    float32x4_t hi = vaddq_f32(vld1q_f32(b), vdupq_n_f32(delta));
+    uint32x4_t signs = vdupq_n_u32(sign);
+    lo = vbslq_f32(vtstq_u32(signs, lo_bits), vnegq_f32(lo), lo);
+    hi = vbslq_f32(vtstq_u32(signs, hi_bits), vnegq_f32(hi), hi);
+    lower = vfmaq_f32(lower, vmulq_n_f32(lo, factor), vld1q_f32(x + 8 * j));
+    upper = vfmaq_f32(upper, vmulq_n_f32(hi, factor), vld1q_f32(x + 8 * j + 4));
 #else
     float sum = 0;
     for (int i = 0; i < 8; i++) {
@@ -57,6 +71,8 @@ static inline float block_dot(int kind, const uint8_t *p, const float *x,
   v = _mm_hadd_ps(v, v);
   v = _mm_hadd_ps(v, v);
   float result = _mm_cvtss_f32(v);
+#elif defined(EMBER_NEON)
+  float result = vaddvq_f32(vaddq_f32(lower, upper));
 #endif
   return scale(bits) * result;
 }
@@ -87,6 +103,8 @@ static inline void dense_row(int kind, int cols, const uint8_t *p,
   int block = kind == 34 ? 32 : 256;
 #ifdef __AVX2__
   __m256 acc[4][2] = {0};
+#elif defined(EMBER_NEON)
+  float32x4_t acc[4][4] = {0};
 #else
   float acc[4][16] = {0};
 #endif
@@ -144,6 +162,30 @@ static inline void dense_row(int kind, int cols, const uint8_t *p,
               _mm256_mul_ps(v, _mm256_loadu_ps(x + t * cols + b + i + j * 8)));
         q = _mm_srli_si128(q, 8);
       }
+#elif defined(EMBER_NEON)
+      uint8x16_t q = vld1q_u8(lo);
+      if (kind != 34) {
+        q = vandq_u8(vshlq_u8(q, vdupq_n_s8(-shift)), vdupq_n_u8(15));
+        if (kind == 136)
+          q = vqtbl1q_u8(vreinterpretq_u8_s8(vld1q_s8(nl)), q);
+        if (kind == 176 || kind == 210) {
+          uint8x16_t hiq = vshlq_u8(vld1q_u8(hi), vdupq_n_s8(-top));
+          hiq = vandq_u8(hiq, vdupq_n_u8(kind == 210 ? 3 : 1));
+          q = vorrq_u8(q, vshlq_n_u8(hiq, 4));
+        }
+      }
+      int8x16_t signed_q = vreinterpretq_s8_u8(q);
+      int16x8_t halves[2] = {vmovl_s8(vget_low_s8(signed_q)),
+                             vmovl_high_s8(signed_q)};
+      for (int j = 0; j < 4; j++) {
+        int32x4_t wide = (j & 1) ? vmovl_high_s16(halves[j / 2])
+                                 : vmovl_s16(vget_low_s16(halves[j / 2]));
+        float32x4_t weights =
+            vsubq_f32(vmulq_n_f32(vcvtq_f32_s32(wide), mul), vdupq_n_f32(sub));
+        for (int t = 0; t < count; t++)
+          acc[t][j] = vfmaq_f32(acc[t][j], weights,
+                                vld1q_f32(x + t * cols + b + i + j * 4));
+      }
 #else
       for (int j = 0; j < 16; j++) {
         int q = (lo[j] >> shift) & 15;
@@ -166,6 +208,9 @@ static inline void dense_row(int kind, int cols, const uint8_t *p,
         _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
     v = _mm_hadd_ps(v, v);
     out[t] = _mm_cvtss_f32(_mm_hadd_ps(v, v));
+#elif defined(EMBER_NEON)
+    out[t] = vaddvq_f32(vaddq_f32(vaddq_f32(acc[t][0], acc[t][1]),
+                                  vaddq_f32(acc[t][2], acc[t][3])));
 #else
     float sum = 0;
     for (int j = 0; j < 16; j++)

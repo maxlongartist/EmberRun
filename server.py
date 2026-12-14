@@ -237,6 +237,11 @@ class Chat(BaseHTTPRequestHandler):
                 "output": len(result),
                 "speed": round(speed, 2) if len(result) > 1 else None,
                 "first": round(first * 1000, 1),
+                **(
+                    {"accepted": engine.accepted, "proposed": engine.proposed}
+                    if engine and self.server.draft
+                    else {}
+                ),
             }
         )
         self.reply(
@@ -303,6 +308,8 @@ if __name__ == "__main__":
         parser.error("--gpu-experts requires --qwen")
     if args.batch is None:
         args.batch = 4 if args.qwen else 16
+    if args.qwen and args.draft > 3:
+        parser.error("Qwen supports 0–3 draft tokens")
     if args.qwen and args.batch > 4:
         parser.error("Qwen supports 1–4 prompt tokens per batch")
     if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and not args.qwen):
@@ -311,7 +318,6 @@ if __name__ == "__main__":
         if (
             args.gpu_head
             or args.model
-            or args.draft
             or args.quant != "q8"
             or not 0 <= args.expert_cache <= 4096
         ):
@@ -325,6 +331,7 @@ if __name__ == "__main__":
             http.gpu_experts = args.gpu_experts
             http.gpu_mib = args.gpu_mib
             http.batch = args.batch
+            http.draft = args.draft
             http.engine = Runtime(
                 *args.qwen,
                 args.threads,
@@ -332,6 +339,7 @@ if __name__ == "__main__":
                 gpu_mib=args.gpu_mib,
                 batch=args.batch,
                 gpu_experts=args.gpu_experts,
+                draft=args.draft,
             )
             try:
                 print("Qwen4 completion server on", http.server_address, flush=True)

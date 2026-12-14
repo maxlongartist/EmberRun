@@ -101,12 +101,19 @@
         <section class="panel min-w-0 p-5 sm:p-6 lg:row-span-2">
           <h2 class="text-lg">Run a prompt</h2>
           <p id="hint" hidden class="mt-2 text-sm text-zinc-400">
-            Experimental Qwen4 completion. Start a sentence for the model to
-            finish. Up to 2,049 tokens including output. Long prompts can
+            Experimental Qwen4. Up to 2,049 tokens including the chat template
+            and reply. Long prompts can
             take several minutes to process.
           </p>
+          <p hidden id="draft" class="mt-2 text-sm text-zinc-400"></p>
           <form id="form" class="mt-5 space-y-4">
             <label>Model<select id="model" required></select></label>
+            <div id="mode-control" hidden>
+              <label>Mode<select id="mode">
+                <option value="raw">Complete text</option>
+                <option value="chat">Single-turn chat</option>
+              </select></label>
+            </div>
             <label
               >Prompt<textarea required id="prompt" rows="4" maxlength="4000">
 Explain gravity in one sentence.</textarea>

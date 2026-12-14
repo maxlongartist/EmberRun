@@ -48,3 +48,35 @@ python qwen.py first.gguf second.gguf tokenizer_dir --batch 4 --show-ids --token
 python qwen.py first.gguf second.gguf tokenizer_dir --message "What is the capital of Japan?" --tokens 8 --show-ids
 python bench_context.py first.gguf second.gguf tokenizer_dir
 ```
+
+## Dense context boundary
+
+With `python bench_context.py first.gguf second.gguf tokenizer_dir --gpu-experts` the Heretic IQ3_XXS checkpoint processed all 2,048 positions on the laptop in 500.91 seconds. The prompt named a color at the start and asked for it again after repeated filler. The model predicted token 6105 (“ blue”) from the final position and rejected an attempted 2,049th input position. This was a single synthetic retrieval check. Other work ran on the PC during the probe. Use this result to check the context limit, not to predict typical throughput or retrieval accuracy.
+
+## Verified prompt lookup
+
+Use `--draft 3` with qwen.py or server.py to try up to three proposed tokens at a time. The default is zero. The CLI prints proposal counts and the dashboard displays the last request's accepted and proposed totals. The server records counts in `/stats` without logging the candidate text.
+
+The decoder looks for a matching suffix of 3–12 tokens in the current request. It evaluates the last output token and its proposed continuation together. Every emitted token comes from a greedy model prediction. A mismatch restores the saved state and replays only the inputs up to the correction. A stop token ends the request. Verification uses up to four positions per pass, independent of the prompt batch setting.
+
+This trades memory for potential decode speed. The temporary snapshot includes the recurrent state and active attention history, approximately 65 MiB at short context plus 40 KiB per active position. Rollback can temporarily require a second copy. For prompts with few matches or frequent rejections, keep drafting disabled.
+
+```sh
+python qwen.py first.gguf second.gguf tokenizer_dir --draft 3 --tokens 13 --show-ids \
+  --message "Repeat exactly: The quick brown fox jumps over the lazy dog."
+python verify_qwen.py first.gguf second.gguf tokenizer_dir
+```
+
+On the Heretic checkpoint the copy prompt accepted six of six draft tokens and matched the eleven greedy output IDs including the stop token. A raw question fragment accepted one of three proposals and matched all thirteen output IDs. Separate checks deliberately changed each possible proposal position in the first block. All three rollbacks reproduced the same eight-token sequence as greedy decoding. These checks assess output consistency. Throughput during concurrent workloads is not a reliable speed comparison.
+
+## Apple Silicon kernels
+
+On ARM64, NEON handles packed IQ expert products and four-row dense products. Run this comparison on Apple Silicon from the project root.
+
+```sh
+cc -std=c11 -O3 -mcpu=native -shared iq.c -o iq.dylib
+cc -std=c11 -O3 -mcpu=native -DEMBER_SCALAR -shared iq.c -o /tmp/ember_scalar.dylib
+python bench_packed.py /tmp/ember_scalar.dylib
+```
+
+One M4 Max run compared the generic C path and NEON on synthetic 512 × 2,048 matrices. The harness alternates build order and measures the median of fourteen five-call samples per build. Each expert call uses one vector and each dense call uses four. Across seven expert formats the speedup ranged from 1.24× to 1.61×. Across five dense formats it ranged from 3.95× to 4.54×. The largest relative L2 difference was below 2e-7. Full-model Mac speed remains unmeasured.

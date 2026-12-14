@@ -148,7 +148,7 @@ class Decoder:
         self.kv = {}
 
     def snapshot(self):
-        # Only the fixed template prefix may be saved. Exclude unused KV slots.
+        # Omit unused KV slots. Speculative snapshots live only within a step.
         size = len(self.history)
         keys = {i: a[:, :, :size].copy() for i, a in self.kv.items()}
         return (
@@ -256,7 +256,7 @@ class Decoder:
     def step(self, token, pool, predict=True):
         return self.chunk([token], pool, predict)
 
-    def chunk(self, ids, pool, predict=True):
+    def chunk(self, ids, pool, predict=True, *, verify=False):
         start = len(self.history)
         if (
             not 1 <= len(ids) <= 4
@@ -283,11 +283,17 @@ class Decoder:
             if not np.isfinite(h).all():
                 raise FloatingPointError(i)
         if predict:
-            z, _ = self.mix(h[-1:], "output_hc_")
-            logits = self.weight("output.weight") @ z[0]
+            z, _ = self.mix(h if verify else h[-1:], "output_hc_")
+            head = self.weight("output.weight")
+            if not verify:
+                logits = head @ z[0]
+                if not np.isfinite(logits).all():
+                    raise FloatingPointError("logits")
+                return int(logits.argmax())
+            logits = project(head, z)
             if not np.isfinite(logits).all():
                 raise FloatingPointError("logits")
-            return int(logits.argmax())
+            return logits.argmax(axis=1).tolist()
 
 
 def tokenizer(path):
@@ -306,6 +312,19 @@ def tokenizer(path):
     return tok
 
 
+def lookup_draft(history, limit):
+    """Copy the most recent continuation of the longest matching suffix."""
+    if limit <= 0:
+        return []
+    for size in range(min(12, len(history) - 1), 2, -1):
+        suffix = history[-size:]
+        for end in range(len(history) - 1, size - 1, -1):
+            if history[end - size : end] == suffix:
+                period = history[end:]
+                return (period * ((limit + len(period) - 1) // len(period)))[:limit]
+    return []
+
+
 class Runtime:
     max_tokens = MAX_POSITIONS + 1
 
@@ -320,6 +339,7 @@ class Runtime:
         gpu_mib=0,
         batch=4,
         gpu_experts=False,
+        draft=0,
     ):
         from packed import delta_native, dense_native, native
 
@@ -334,6 +354,9 @@ class Runtime:
         if batch not in (1, 2, 3, 4):
             raise ValueError("Expected 1–4 prompt tokens")
         self.batch = batch
+        if draft not in (0, 1, 2, 3):
+            raise ValueError("Expected 0–3 draft tokens")
+        self.draft = draft
         self.tok = tokenizer(vocab)
         self.model = Decoder(trunk, table, mib, compact)
         self.model_id = (
@@ -402,6 +425,35 @@ class Runtime:
         ]
 
     batch = 1
+    draft = 0
+
+    def advance(self, last, remaining):
+        model = self.model
+        draft = (
+            lookup_draft(model.history + [last], min(self.draft, remaining - 1))
+            if self.draft
+            else []
+        )
+        if not draft:
+            return [model.step(last, self.pool)]
+        self.proposed += len(draft)
+        saved = model.snapshot()
+        block = [last, *draft]
+        predictions = model.chunk(block, self.pool, verify=True)
+        for i, proposal in enumerate(draft):
+            actual = predictions[i]
+            if actual == proposal:
+                self.accepted += 1
+            if actual in self.stops:
+                # Request ends immediately and generate() clears all state.
+                return predictions[: i + 1]
+            if actual != proposal:
+                model.restore(saved)
+                # Consume only the seed token and verified inputs. The correction
+                # becomes the seed of the next step.
+                self.prefill(block[: i + 1], False)
+                return predictions[: i + 1]
+        return predictions
 
     def prefill(self, ids, predict):
         for start in range(0, len(ids), self.batch):
@@ -417,6 +469,7 @@ class Runtime:
         if not ids or n < 1 or len(ids) + n > self.max_tokens:
             raise ValueError("Input plus output exceeds the short-context limit")
         model = self.model
+        self.proposed = self.accepted = 0
         start = time.perf_counter()
         try:
             prefix = self.chat_prefix() if ids[0] == 248045 else []
@@ -431,7 +484,7 @@ class Runtime:
             first = time.perf_counter()
             out = [token]
             while len(out) < n and out[-1] not in self.stops:
-                out.append(model.step(out[-1], self.pool))
+                out.extend(self.advance(out[-1], n - len(out)))
             elapsed = time.perf_counter() - first
             return out, first - start, (len(out) - 1) / max(elapsed, 1e-9)
         finally:
@@ -470,6 +523,7 @@ if __name__ == "__main__":
     )
     p.add_argument("--batch", type=int, choices=range(1, 5), default=4)
     p.add_argument("--gpu-experts", action="store_true")
+    p.add_argument("--draft", type=int, choices=range(4), default=0)
     args = p.parse_args()
     if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and args.expanded):
         p.error("Use 0–398 MiB for packed mode or 0 for expanded")
@@ -483,12 +537,15 @@ if __name__ == "__main__":
         args.gpu_mib,
         args.batch,
         args.gpu_experts,
+        args.draft,
     )
     print("Loaded", flush=True)
     try:
         for prompt in args.message or args.prompt or ["The capital of France is"]:
             ids = engine.message_ids(prompt) if args.message else engine.encode(prompt)
             out, first, rate = engine.generate(ids, args.tokens)
+            if args.draft:
+                print("Draft accepted", engine.accepted, "proposed", engine.proposed)
             if args.show_ids:
                 print("Prompt tokens", len(ids), "Generated IDs", out)
             print(

@@ -40,17 +40,17 @@ curl http://127.0.0.1:8766/v1/completions -H 'Content-Type: application/json' \
 
 Requests run serially. Each resets prompt history, attention and recurrent state. The server retains weights between requests. Use `--expert-cache` on the server or `--cache-mib` on the CLI to reserve a maximum payload in MiB for packed expert copies. Both default to zero.
 
-The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 2,048 positions (the tested indexer top-k) and predicts one final token. Prompt plus requested output must fit in 2,049 tokens, with 1–64 output tokens via HTTP. Greedy raw completions and one user message with thinking disabled are supported. Long-context sparse attention, streaming and multi-turn chat remain future work. KV buffers grow geometrically. A synthetic history test covers all 2,048 slots. A real completion with 132 repeated words followed by a five-token prompt crossed the old limit and took 78.9 seconds to first token. Full-length real generation is unverified.
+The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 2,048 positions (the tested indexer top-k) and predicts one final token. Prompt plus requested output must fit in 2,049 tokens, with 1–64 output tokens via HTTP. Greedy raw completions and one user message with thinking disabled are supported. Long-context sparse attention, streaming and multi-turn chat remain future work. KV buffers grow geometrically. A synthetic history test covers all 2,048 slots. A real completion with 132 repeated words followed by a five-token prompt crossed the old limit and took 78.9 seconds to first token. The [2,048-position retrieval probe](QWEN_BATCH.md#dense-context-boundary) also passed on the Heretic checkpoint.
 
 ## Single-turn chat
 
-Use `--message "What is the capital of Japan?"` instead of `--prompt` or send one user message to `/v1/chat/completions`. See [request examples and PolyStrata comparison](COMPARISON.md). The merged layout advertises `qwen4-merged-iq3`. The prepared trunk advertises `qwen4-sc117-iq3`. The browser form still submits raw completions.
+Use `--message "What is the capital of Japan?"` instead of `--prompt` or send one user message to `/v1/chat/completions`. See [request examples and PolyStrata comparison](COMPARISON.md). The merged layout advertises `qwen4-merged-iq3`. The prepared trunk advertises `qwen4-sc117-iq3`. The browser mode selector offers text completion and single-turn chat.
 
 The first chat saves a snapshot of only the constant system and user-role prefix, before reading any user text. Later calls restore a private copy. This adds approximately 65 MiB of state per running chat server. Raw completions do not need this cache.
 
 ## Prompt batching and expert offload
 
-The default prompt batch is four tokens. See [measurements and CUDA expert setup](QWEN_BATCH.md) for the optional `--gpu-experts` mode.
+The default prompt batch is four tokens. See [measurements and CUDA expert setup](QWEN_BATCH.md) for the optional `--gpu-experts` and `--draft 3` modes, real-checkpoint verification and Apple Silicon kernel timings.
 
 ## Optional Windows CUDA projection
 

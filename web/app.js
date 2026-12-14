@@ -68,18 +68,42 @@ function chart(history) {
   el("chart").replaceChildren(canvas);
 }
 let completion = false;
+const example = { raw: "The capital of France is", chat: "What is the capital of France?" };
+el("mode").onchange = () => {
+  const mode = el("mode").value;
+  if (Object.values(example).includes(el("prompt").value)) {
+    el("prompt").value = example[mode];
+    el("limit").value = mode === "chat" ? "16" : "4";
+  }
+};
 function render(s) {
   const { history, totals } = s,
     latest = history.at(-1);
   if (previous === JSON.stringify(s)) return;
   previous = JSON.stringify(s);
+  if (completion && !s.completion) {
+    completion = false;
+    el("mode-control").hidden = true;
+    el("hint").hidden = true;
+    el("mode").value = "raw";
+    el("limit").replaceChildren(
+      ...[16, 32, 64, 128, 256, 512].map((n) => new Option(n, n, false, n === 64)),
+    );
+  }
   if (s.completion && !completion) {
     completion = true;
-    el("prompt").value = "The capital of France is";
+    if (el("prompt").value === el("prompt").defaultValue) el("prompt").value = example.raw;
     el("limit").replaceChildren(
       ...[1, 4, 8, 16, 32, 64].map((n) => new Option(n, n, false, n === 4)),
     );
     el("hint").hidden = false;
+    el("mode-control").hidden = false;
+  }
+  el("draft").hidden = !s.completion || !s.draft;
+  if (s.completion && s.draft) {
+    put("draft", latest?.proposed
+      ? "Last request · " + latest.accepted + " of " + latest.proposed + " draft tokens accepted"
+      : "Prompt lookup on · No draft tokens proposed");
   }
   const selected = el("model").value;
   el("model").replaceChildren(
@@ -155,7 +179,9 @@ async function refresh() {
 el("form").onsubmit = async (e) => {
   e.preventDefault();
   if (busy) return;
+  const raw = completion && el("mode").value === "raw";
   busy = true;
+  el("mode").disabled = true;
   el("run").disabled = true;
   el("answer").hidden = true;
   put("run", "Generating…");
@@ -163,14 +189,14 @@ el("form").onsubmit = async (e) => {
   put("state", "Running locally");
   try {
     const res = await fetch(
-      completion ? "/v1/completions" : "/v1/chat/completions",
+      raw ? "/v1/completions" : "/v1/chat/completions",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: el("model").value,
           max_tokens: Number(el("limit").value),
-          ...(completion
+          ...(raw
             ? { prompt: el("prompt").value }
             : { messages: [{ role: "user", content: el("prompt").value }] }),
         }),
@@ -180,7 +206,7 @@ el("form").onsubmit = async (e) => {
     if (!res.ok) throw Error(data.error.message);
     put(
       "reply",
-      (completion ? data.choices[0].text : data.choices[0].message.content) ||
+      (raw ? data.choices[0].text : data.choices[0].message.content) ||
         "No text generated.",
     );
     el("answer").hidden = false;
@@ -188,6 +214,7 @@ el("form").onsubmit = async (e) => {
     put("error", err.message);
   } finally {
     busy = false;
+    el("mode").disabled = false;
     put("run", "Run inference →");
     refresh();
   }
