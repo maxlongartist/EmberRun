@@ -49,9 +49,13 @@ def resolve_model(source, quant):
     return target
 
 
-def generate(ids, budget, count, quant="q8", model=None, threads=1, gpu=False):
+def generate(
+    ids, budget, count, quant="q8", model=None, threads=1, gpu=False, batch=16, draft=0
+):
     if quant not in ("q4", "q8") or count < 1 or not ids or len(ids) + count - 1 > 8192:
         raise ValueError("invalid quant or context")
+    if not 1 <= batch <= 16 or not 0 <= draft <= 4:
+        raise ValueError("batch must be 1–16 and draft 0–4")
     if not 1 <= threads <= 8:
         raise ValueError("threads must be 1 to 8")
     if gpu and (quant != "q8" or budget < 28):
@@ -67,7 +71,12 @@ def generate(ids, budget, count, quant="q8", model=None, threads=1, gpu=False):
     ]
     with subprocess.Popen(
         cmd,
-        env={**os.environ, "EMBER_THREADS": str(threads)},
+        env={
+            **os.environ,
+            "EMBER_THREADS": str(threads),
+            "EMBER_BATCH": str(batch),
+            "EMBER_DRAFT": str(draft),
+        },
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -106,6 +115,20 @@ if __name__ == "__main__":
     p.add_argument(
         "--gpu-head", action="store_true", help="Experimental Q8 GPU projection"
     )
+    p.add_argument(
+        "--batch",
+        type=int,
+        choices=range(1, 17),
+        default=16,
+        help="Prompt tokens per weight pass",
+    )
+    p.add_argument(
+        "--draft",
+        type=int,
+        choices=range(5),
+        default=0,
+        help="Prompt lookup candidates per verification step",
+    )
     a = p.parse_args()
     if a.gpu_head and (a.quant != "q8" or a.resident < 28 or not gpu_exe.is_file()):
         p.error("Build ember-gpu and use Q8 with at least 28 MiB resident")
@@ -116,7 +139,17 @@ if __name__ == "__main__":
         ([32, 130] if a.gpu_head else [0, 32, 130]) if a.bench else [a.resident]
     ):
         runs = [
-            generate(ids, budget, a.tokens, a.quant, model, a.threads, a.gpu_head)
+            generate(
+                ids,
+                budget,
+                a.tokens,
+                a.quant,
+                model,
+                a.threads,
+                a.gpu_head,
+                a.batch,
+                a.draft,
+            )
             for _ in range(3 if a.bench else 1)
         ]
         if baseline is None:

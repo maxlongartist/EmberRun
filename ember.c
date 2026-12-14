@@ -1,4 +1,7 @@
 // Single-sequence SmolLM2-135M CPU decoder. Little endian, C11.
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -63,44 +66,60 @@ static float dot4(const unsigned char *p, const int8_t *x, int n) {
   }
   return sum;
 }
+#include "mapping.h"
 #include "workers.h"
-static void linear(float *y, const float *x, int rows, int cols) {
-  int8_t q[F];
-  float s = quant(q, x, cols);
+// Apply each weight tile to every token before advancing the file cursor.
+enum { BATCH = 16, DRAFT = 4 };
+static void linear(float *y, const float *x, int rows, int cols, int batch) {
+  static int8_t q[BATCH * F];
+  float scales[BATCH];
+  for (int t = 0; t < batch; t++)
+    scales[t] = quant(q + t * cols, x + t * cols, cols);
   int pitch = stride(cols);
   for (int i = 0; i < rows;) {
     int count = rows - i;
     if (offset + count * pitch > cap && count > TILE)
       count = TILE;
     const unsigned char *p = take(count * pitch);
-    dispatch((Matrix){y + i, q, p, count, cols, s});
+    dispatch((Matrix){y + i, q, p, count, cols, scales, batch, rows});
     i += count;
   }
 }
-static void norm(float *y, const float *x) {
-  float a = 0;
+static void norm(float *y, const float *x, int batch) {
   unsigned char *w = take(D * 4);
-  for (int i = 0; i < D; i++)
-    a += x[i] * x[i];
-  float s = 1 / sqrtf(a / D + 1e-5f);
-  for (int i = 0; i < D; i++)
-    y[i] = x[i] * s * scalar(w + 4 * i);
+  for (int t = 0; t < batch; t++, x += D, y += D) {
+    float a = 0;
+    for (int i = 0; i < D; i++)
+      a += x[i] * x[i];
+    float scale = 1 / sqrtf(a / D + 1e-5f);
+    for (int i = 0; i < D; i++)
+      y[i] = x[i] * scale * scalar(w + 4 * i);
+  }
 }
-static void rope(float *x, int n, int pos) {
+static float cosine[BATCH][H / 2], sine[BATCH][H / 2];
+static void rotations(int pos, int batch) {
   for (int i = 0; i < H / 2; i++) {
-    float phase = pos * powf(100000, -2.f * i / H), c = cosf(phase),
-          s = sinf(phase);
-    for (int j = i; j < n; j += H) {
-      float a = x[j], b = x[j + H / 2];
-      x[j] = a * c - b * s;
-      x[j + H / 2] = a * s + b * c;
+    float frequency = powf(100000, -2.f * i / H);
+    for (int t = 0; t < batch; t++) {
+      float phase = (pos + t) * frequency;
+      cosine[t][i] = cosf(phase);
+      sine[t][i] = sinf(phase);
     }
   }
 }
+static void rope(float *x, int n, int t) {
+  for (int j = 0; j < n; j += H)
+    for (int i = 0; i < H / 2; i++) {
+      float c = cosine[t][i], s = sine[t][i], a = x[j + i],
+            b = x[j + i + H / 2];
+      x[j + i] = a * c - b * s;
+      x[j + i + H / 2] = a * s + b * c;
+    }
+}
 static void attention(float *out, float *q, float *k, float *v, int layer,
-                      int pos) {
-  rope(q, D, pos);
-  rope(k, K, pos);
+                      int pos, int slot) {
+  rope(q, D, slot);
+  rope(k, K, slot);
   for (int g = 0; g < 3; g++) {
     Block *b = kv + (layer * 3 + g) * context * 2;
     b[2 * pos].s = quant(b[2 * pos].q, k + g * H, H);
@@ -169,9 +188,7 @@ static void project_gpu(float *logits, const float *z) {
   }
 }
 #endif
-static int step(int id, int pos, int predict) {
-  float x[D], z[D], q[D], k[K], v[K], gate[F], up[F];
-  static float logits[V];
+static void embedding(float *x, int id) {
   offset = 8 + id * (stride(D));
   unsigned char *p = take(stride(D));
   if (q4) {
@@ -184,41 +201,80 @@ static int step(int id, int pos, int predict) {
   } else
     for (int i = 0; i < D; i++)
       x[i] = scalar(p) * (int8_t)p[i + 4];
-  offset = 8 + V * (stride(D));
+}
+static void forward(const int *ids, int pos, int batch, int predictions,
+                    int *result) {
+  enum { QKV = D + 2 * K };
+  static float x[BATCH * D], z[BATCH * D], qkv[BATCH * QKV], tmp[BATCH * D],
+      pair[BATCH * 2 * F], gate[BATCH * F];
+  static float logits[(DRAFT + 1) * V];
+  rotations(pos, batch);
+  for (int t = 0; t < batch; t++)
+    embedding(x + t * D, ids[t]);
+  offset = 8 + V * stride(D);
   for (int l = 0; l < L; l++) {
-    norm(z, x);
-    linear(q, z, D, D);
-    linear(k, z, K, D);
-    linear(v, z, K, D);
-    attention(z, q, k, v, l, pos);
-    linear(q, z, D, D);
-    for (int i = 0; i < D; i++)
-      x[i] += q[i];
-    norm(z, x);
-    linear(gate, z, F, D);
-    linear(up, z, F, D);
-    for (int i = 0; i < F; i++)
-      gate[i] *= up[i] / (1 + expf(-gate[i]));
-    linear(z, gate, D, F);
-    for (int i = 0; i < D; i++)
-      x[i] += z[i];
+    norm(z, x, batch);
+    // The pack stores Q,K,V and gate,up consecutively with identical row
+    // widths.
+    linear(qkv, z, QKV, D, batch);
+    for (int t = 0; t < batch; t++) {
+      float *q = qkv + t * QKV;
+      attention(z + t * D, q, q + D, q + D + K, l, pos + t, t);
+    }
+    linear(tmp, z, D, D, batch);
+    for (int i = 0; i < batch * D; i++)
+      x[i] += tmp[i];
+    norm(z, x, batch);
+    linear(pair, z, 2 * F, D, batch);
+    for (int t = 0; t < batch; t++) {
+      float *g = pair + 2 * t * F;
+      for (int i = 0; i < F; i++)
+        gate[t * F + i] = g[i] * (g[i + F] / (1 + expf(-g[i])));
+    }
+    linear(tmp, gate, D, F, batch);
+    for (int i = 0; i < batch * D; i++)
+      x[i] += tmp[i];
   }
-  if (!predict)
-    return -1;
-  norm(z, x);
+  if (!predictions)
+    return;
+  norm(z, x + (batch - predictions) * D, predictions);
   if (offset != model_size)
     fail("bad layout");
   offset = 8;
 #ifdef EMBER_GPU
-  project_gpu(logits, z);
+  for (int t = 0; t < predictions; t++)
+    project_gpu(logits + t * V, z + t * D);
 #else
-  linear(logits, z, V, D);
+  linear(logits, z, V, D, predictions);
 #endif
-  int best = 0;
-  for (int i = 1; i < V; i++)
-    if (logits[i] > logits[best])
-      best = i;
-  return best;
+  for (int t = 0; t < predictions; t++) {
+    const float *scores = logits + t * V;
+    int best = 0;
+    for (int j = 1; j < V; j++)
+      if (scores[j] > scores[best])
+        best = j;
+    result[t] = best;
+  }
+}
+
+// Propose a prior continuation of the longest recent matching suffix.
+// Candidates must come entirely from the already committed token history.
+static int propose(int *ids, int len, int limit) {
+  if (limit <= 0)
+    return 0;
+  for (int size = 8; size >= 3; size--) {
+    for (int i = len - size - 1; i >= 0 && i >= len - 2048; i--) {
+      if (ids[i] != ids[len - size] ||
+          memcmp(ids + i, ids + len - size, size * sizeof(int)))
+        continue;
+      int n = len - i - size;
+      if (n > limit)
+        n = limit;
+      memcpy(ids + len, ids + i + size, n * sizeof(int));
+      return n;
+    }
+  }
+  return 0;
 }
 static int number(char *s, int max) {
   char *end;
@@ -253,9 +309,12 @@ int main(int argc, char **argv) {
   if (fseek(file, 0, SEEK_END) || ftell(file) != model_size)
     fail("invalid model");
   rewind(file);
-  pool = malloc(cap + 1);
+  pool = map_prefix(file, cap);
+  int mapped = pool != NULL;
+  if (!mapped)
+    pool = malloc(cap + 1);
   kv = calloc(context * L * 6, sizeof(Block));
-  if (!kv || !pool || fread(pool, 1, cap, file) != (size_t)cap)
+  if (!kv || !pool || (!mapped && fread(pool, 1, cap, file) != (size_t)cap))
     fail("allocation/load failed");
 #ifdef EMBER_GPU
   if (q4 || cap < 8 + V * (D + 4))
@@ -267,29 +326,62 @@ int main(int argc, char **argv) {
   int n = setting ? number(setting, MAX_THREADS) : 1;
   if (!n)
     fail("invalid worker count");
-  int id = 0;
-  for (int i = 0; i < context; i++) {
-    if (i < prompt) {
-      char line[16];
-      if (!fgets(line, sizeof line, stdin) || !strchr(line, '\n'))
-        fail("missing prompt token");
-      line[strcspn(line, "\r\n")] = 0;
-      id = number(line, V - 1);
+  static int ids[8193];
+  int results[DRAFT + 1];
+  for (int i = 0; i < prompt; i++) {
+    char line[16];
+    if (!fgets(line, sizeof line, stdin) || !strchr(line, '\n'))
+      fail("missing prompt token");
+    line[strcspn(line, "\r\n")] = 0;
+    ids[i] = number(line, V - 1);
+  }
+  char *draft = getenv("EMBER_DRAFT");
+  int width = draft ? number(draft, DRAFT) : 0;
+  char *chunk = getenv("EMBER_BATCH");
+  int block = chunk ? number(chunk, BATCH) : BATCH;
+  if (!block)
+    fail("invalid batch size");
+  if (cap == model_size)
+    launch(n);
+  for (int pos = 0; pos < prompt;) {
+    int size = prompt - pos < block ? prompt - pos : block;
+    forward(ids + pos, pos, size, pos + size == prompt, results);
+    pos += size;
+  }
+  int len = prompt, proposed = 0, accepted = 0, ready = 1;
+  while (len <= context) {
+    int guesses = 0;
+    if (!ready) {
+      int remaining = context - len;
+      guesses = propose(ids, len, width < remaining ? width : remaining);
+      proposed += guesses;
+      forward(ids + len - 1, len - 1, guesses + 1, guesses + 1, results);
     }
-    if (i == 0 && cap == model_size)
-      launch(n);
-    id = step(id, i, i >= prompt - 1);
-    if (id >= 0) {
-      printf("%d\n", id);
-      fflush(stdout);
-      if (id == 2)
+    ready = 0;
+    // Reject at the first mismatch. Stale KV slots beyond len are masked
+    // by causal attention and overwritten on the next forward pass.
+    for (int i = 0; i <= guesses; i++) {
+      int match = i < guesses && ids[len] == results[i];
+      ids[len++] = results[i];
+      printf("%d\n", results[i]);
+      if (match)
+        accepted++;
+      if (results[i] == 2 || !match)
         break;
     }
+    fflush(stdout);
+    if (ids[len - 1] == 2)
+      break;
   }
+  if (width)
+    fprintf(stderr, "draft_accepted=%d proposed=%d\n", accepted, proposed);
   fprintf(stderr, "resident=%ld kv=%zu tile=%zu file_reads=%.0f bytes\n", cap,
           context * L * 6 * sizeof(Block), sizeof scratch, (double)streamed);
   shutdown_workers();
   free(kv);
-  free(pool);
+  if (mapped)
+    unmap_prefix(pool, cap);
+  else
+    free(pool);
   fclose(file);
 }

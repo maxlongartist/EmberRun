@@ -111,6 +111,8 @@ class Chat(BaseHTTPRequestHandler):
                 dict(
                     models=list(MODELS),
                     gpu=self.server.gpu,
+                    batch=self.server.batch,
+                    draft=self.server.draft,
                     budget=self.server.budget,
                     threads=self.server.threads,
                     history=list(self.server.history),
@@ -157,6 +159,8 @@ class Chat(BaseHTTPRequestHandler):
                 self.server.model_path,
                 self.server.threads,
                 self.server.gpu,
+                self.server.batch,
+                self.server.draft,
             )
         except (OSError, RuntimeError):
             return self.error(500, "Decoder failed")
@@ -202,6 +206,8 @@ class LocalServer(HTTPServer):
     model_path = None
     threads = 1
     gpu = False
+    batch = 16
+    draft = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -224,6 +230,8 @@ if __name__ == "__main__":
     parser.add_argument("--model")
     parser.add_argument("--quant", choices=["q8", "q4"], default="q8")
     parser.add_argument("--gpu-head", action="store_true")
+    parser.add_argument("--batch", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--draft", type=int, choices=range(5), default=0)
     args = parser.parse_args()
     if args.gpu_head:
         if args.quant != "q8" or args.resident < 28 or not gpu_exe.is_file():
@@ -236,6 +244,8 @@ if __name__ == "__main__":
         parser.error("Pack a model first")
     with LocalServer(("127.0.0.1", args.port), Chat) as http:
         http.gpu = args.gpu_head
+        http.batch = args.batch
+        http.draft = args.draft
         http.budget = args.resident
         http.threads = args.threads
         print("Listening on", http.server_address, flush=True)

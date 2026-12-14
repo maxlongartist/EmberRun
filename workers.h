@@ -24,16 +24,34 @@ typedef struct {
   const int8_t *q;
   const unsigned char *p;
   int rows, cols;
-  float scale;
+  const float *scales;
+  int batch, pitch;
 } Matrix;
+#include "batch_dot.h"
 static Matrix job;
 static void compute(Matrix m, int first, int end) {
   int pitch = stride(m.cols);
   const unsigned char *p = m.p + first * pitch;
-  for (int j = first; j < end; j++, p += pitch)
-    m.y[j] =
-        m.scale * (q4 ? dot4(p, m.q, m.cols)
-                      : scalar(p) * dot(m.q, (const int8_t *)(p + 4), m.cols));
+  for (int j = first; j < end; j++, p += pitch) {
+    int t = 0;
+    for (; t + 4 <= m.batch; t += 4) {
+      float sums[4] = {0};
+      const int8_t *x = m.q + t * m.cols;
+      if (q4)
+        packed_four(x, p, m.cols, sums);
+      else
+        dot_four(x, p, m.cols, sums);
+      for (int k = 0; k < 4; k++)
+        m.y[j + (t + k) * m.pitch] = m.scales[t + k] * sums[k];
+    }
+    for (; t < m.batch; t++) {
+      const int8_t *x = m.q + t * m.cols;
+      m.y[j + t * m.pitch] =
+          m.scales[t] *
+          (q4 ? dot4(p, x, m.cols)
+              : scalar(p) * dot(x, (const int8_t *)(p + 4), m.cols));
+    }
+  }
 }
 static void part(int i) {
   compute(job, job.rows * i / threads, job.rows * (i + 1) / threads);

@@ -2,6 +2,8 @@
 
 **CPU inference for SmolLM2-135M-Instruct with a configurable resident weight budget.** A C11 decoder with optional parallel matrix kernels runs the transformer. Python loads checkpoints, tokenizes prompts and provides a local chat endpoint. No GPU or PyTorch is required for generation.
 
+**Faster prompt processing** — The decoder now batches up to 16 prompt tokens automatically. On a 118-token Q8 prompt at a 32 MiB weight budget, median time to first token fell from 3.29 s to 0.59 s on a Ryzen 7 7840HS. [Measurements and reproduction steps](BATCH.md) separate startup gains from decode speed. Both run.py and server.py accept `--batch 1` through `--batch 16` and optional `--draft 4` for verified prompt lookup on repetitive text. Rebuild the native executable after updating.
+
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
 ## Checkpoint support
