@@ -2,7 +2,7 @@
 
 **CPU inference for SmolLM2-135M-Instruct with a configurable resident weight budget.** A C11 decoder with optional parallel matrix kernels runs the transformer. Python loads checkpoints, tokenizes prompts and provides a local chat endpoint. No GPU or PyTorch is required for generation.
 
-**Experimental Qwen4 support** — [Run short SC117 completions](QWEN.md) with six packed IQ expert formats on CPU. Packed CPU mode cut peak working set from 14,682 to 6,178 MiB in a four-request test. Rebuild iq.c before running this mode. It requires a specific two-file GGUF layout.
+**Experimental Qwen4 support** — [Run Qwen4 completions and single-turn chat](QWEN.md) with seven packed IQ expert formats. See the [same-checkpoint comparison with PolyStrata](COMPARISON.md). Packed CPU mode cut peak working set from 14,682 to 6,178 MiB in a four-request test. Rebuild iq.c before running this mode. It requires a specific two-file GGUF layout.
 
 **Faster prompt processing** — The decoder now batches up to 16 prompt tokens automatically. On a 118-token Q8 prompt at a 32 MiB weight budget, median time to first token fell from 3.29 s to 0.59 s on a Ryzen 7 7840HS. [Measurements and reproduction steps](BATCH.md) separate startup gains from decode speed. Both run.py and server.py accept `--batch 1` through `--batch 16` and optional `--draft 4` for verified prompt lookup on repetitive text. Rebuild the native executable after updating.
 
@@ -111,4 +111,4 @@ After preparing all sources above, run `shasum -a 256 -c IMPORTS.sha256` and `py
 
 ## MoE research
 
-The [Qwen4 expert probe](EXPERTS.md) exercises a byte-limited cache against real packed weights with synthetic input. The [experimental Qwen4 decoder](QWEN.md) now runs all 40 layers for short raw completions.
+The [Qwen4 expert probe](EXPERTS.md) exercises a byte-limited cache against real packed weights with synthetic input. The [experimental Qwen4 decoder](QWEN.md) now runs all 40 layers for raw completions and one user turn.

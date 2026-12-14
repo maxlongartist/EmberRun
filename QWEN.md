@@ -1,11 +1,12 @@
-# Experimental Qwen4 short completions
+# Experimental Qwen4 completions and one-turn chat
 
 EmberRun can finish a sentence on CPU with the SC117 35B-A3B IQ3_XXS checkpoint. This is a research decoder for checking individual layers and measuring bottlenecks. Output quality varies. For example, a prompt about France produced “ Paris. The capital of” while the equivalent Japan prompt returned a blank to fill in. Independent token and logit parity remains unverified.
 
 ## What you need
 
 - A trusted, prepared `qwen4exp` trunk GGUF with 40 layers, 256 routed experts per layer and eight active experts. The tested layout uses the Strata trunk and the matching original second GGUF shard containing `per_layer_token_embd.weight`.
-- The matching tokenizer directory containing `vocab.json` and `merges.txt`. EmberRun uses byte-level BPE with a vocabulary sanity check. Special tokens and chat formatting are unverified.
+- Alternatively, pass the original merged first shard and matching second shard. Tested on Heretic IQ3_XXS with BF16 PLE. EmberRun views the fused projection rows in place, skips the extra MTP layer and handles IQ1_S directly. This layout follows the [Strata GGUF split conventions](https://github.com/Niko1221/Strata).
+- The matching tokenizer directory containing `vocab.json` and `merges.txt`. EmberRun uses byte-level BPE with a vocabulary sanity check. Only the fixed thinking-off template has been exercised. Tokenization can differ from the original tokenizer, particularly on multilingual input.
 - Substantial free host memory. The packed default keeps most dense weights in mapped GGUF pages. Allow room for those pages, recurrent state and temporary buffers. A zero expert cache still uses the OS page cache. The SmolLM2 resident budget does not apply.
 
 Install the Python dependencies with `python -m pip install -r requirements.txt`. Rebuild the native library after upgrading. Build it from the project root using a compiler with C11 and `_Float16` support. Choose one command for your target.
@@ -39,7 +40,13 @@ curl http://127.0.0.1:8766/v1/completions -H 'Content-Type: application/json' \
 
 Requests run serially. Each resets prompt history, attention and recurrent state. The server retains weights between requests. Use `--expert-cache` on the server or `--cache-mib` on the CLI to reserve a maximum payload in MiB for packed expert copies. Both default to zero.
 
-The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 2,048 positions (the tested indexer top-k) and predicts one final token. Prompt plus requested output must fit in 2,049 tokens, with 1–64 output tokens via HTTP. Only greedy raw completions are supported. Long-context sparse attention, streaming and chat remain future work. KV buffers grow geometrically. A synthetic history test covers all 2,048 slots. A real completion with 132 repeated words followed by a five-token prompt crossed the old limit and took 78.9 seconds to first token. Full-length real generation is unverified.
+The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 2,048 positions (the tested indexer top-k) and predicts one final token. Prompt plus requested output must fit in 2,049 tokens, with 1–64 output tokens via HTTP. Greedy raw completions and one user message with thinking disabled are supported. Long-context sparse attention, streaming and multi-turn chat remain future work. KV buffers grow geometrically. A synthetic history test covers all 2,048 slots. A real completion with 132 repeated words followed by a five-token prompt crossed the old limit and took 78.9 seconds to first token. Full-length real generation is unverified.
+
+## Single-turn chat
+
+Use `--message "What is the capital of Japan?"` instead of `--prompt` or send one user message to `/v1/chat/completions`. See [request examples and PolyStrata comparison](COMPARISON.md). The merged layout advertises `qwen4-merged-iq3`. The prepared trunk advertises `qwen4-sc117-iq3`. The browser form still submits raw completions.
+
+The first chat saves a snapshot of only the constant system and user-role prefix, before reading any user text. Later calls restore a private copy. This adds approximately 65 MiB of state per running chat server. Raw completions do not need this cache.
 
 ## Optional Windows CUDA projection
 

@@ -37,6 +37,9 @@ class Experts:
         self.t = {t.name: t for t in reader.tensors}
         self.k = reader.fields["qwen4exp.expert_used_count"].contents()
         self.layers = reader.fields["qwen4exp.block_count"].contents()
+        mtp = reader.fields.get("qwen4exp.nextn_predict_layers")
+        if mtp is not None:
+            self.layers -= int(mtp.contents())
         self.shared = {}
         self.cache = ExpertCache(mib * 1048576)
 

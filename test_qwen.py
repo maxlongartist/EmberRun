@@ -17,6 +17,9 @@ class Stub:
     def encode(self, x):
         return list(range(len(x)))
 
+    def message_ids(self, text):
+        return self.encode(text)
+
     def generate(self, ids, n):
         return [3, 248044], 0.03, 12
 
@@ -81,14 +84,20 @@ class Qwen(unittest.TestCase):
                 response["choices"][0],
                 {"text": " Paris", "index": 0, "finish_reason": "stop"},
             )
-            self.assertEqual(request("/v1/chat/completions", data)[0], 404)
+            self.assertEqual(request("/v1/chat/completions", data)[0], 400)
+            chat = {"model": QWEN, "messages": [{"role": "user", "content": "Hi"}]}
+            status, reply = request("/v1/chat/completions", chat)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["choices"][0]["message"]["content"], " Paris")
+            chat["messages"] *= 2
+            self.assertEqual(request("/v1/chat/completions", chat)[0], 400)
             self.assertEqual(
                 request("/v1/completions", dict(data, prompt="x" * 2049))[0], 400
             )
             stats = request("/stats")[1]
             self.assertNotIn("Paris", json.dumps(stats))
             self.assertTrue(stats["completion"])
-            self.assertEqual(stats["totals"]["requests"], 1)
+            self.assertEqual(stats["totals"]["requests"], 2)
 
     def test_dense_history(self):
         from qwen import MAX_POSITIONS, append_kv
@@ -112,3 +121,104 @@ class Qwen(unittest.TestCase):
         data["prompt"] += "x"
         with self.assertRaises(ValueError):
             completion(data, Stub())
+
+    def test_merged_views(self):
+        from types import SimpleNamespace
+
+        from qwen import expose_projections
+
+        for merged, left, right, n, m in [
+            ("attn_qkv_gate", "attn_qkv", "attn_gate", 8192, 4096),
+            ("ssm_beta_alpha", "ssm_beta", "ssm_alpha", 32, 32),
+            ("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", 256, 4),
+            ("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", 256, 4),
+        ]:
+            a = np.arange((n + m) * 8).reshape(n + m, 8)
+            t = SimpleNamespace(data=a, tensor_type=None, shape=(8, n + m))
+            tensors = {f"blk.0.{merged}.weight": t}
+            expose_projections(tensors, 1)
+            for name, rows in ((left, a[:n]), (right, a[n:])):
+                view = tensors[f"blk.0.{name}.weight"]
+                self.assertTrue(np.shares_memory(view.data, a))
+                np.testing.assert_array_equal(view.data, rows)
+                self.assertEqual(view.shape, (8, len(rows)))
+            with self.assertRaises(ValueError):
+                expose_projections(tensors, 1)
+
+    def test_message_ids(self):
+        from qwen import Runtime
+
+        runtime = Runtime.__new__(Runtime)
+        runtime.encode = lambda s: [7] if s == "Hi" else [9]
+        self.assertEqual(
+            runtime.message_ids("Hi"),
+            [
+                248045,
+                8678,
+                198,
+                9,
+                248046,
+                198,
+                248045,
+                846,
+                198,
+                7,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                248069,
+            ],
+        )
+        with self.assertRaises(ValueError):
+            runtime.message_ids(" ")
+
+    def test_prefix_reuse(self):
+        from qwen import Decoder, Runtime
+
+        rt = Runtime.__new__(Runtime)
+        rt.pool = None
+        rt.stops = set()
+        rt.prefix_state = None
+        rt.encode = lambda text: [{"one": 42, "two": 47}.get(text, 20)]
+        model = rt.model = Decoder.__new__(Decoder)
+        calls = []
+
+        def step(t, pool, predict=True):
+            calls.append(t)
+            model.history.append(t)
+            return 7
+
+        model.step = step
+        model.reset()
+        first = rt.message_ids("one")
+        second = rt.message_ids("two")
+        rt.generate(first, 2)
+        self.assertEqual(rt.prefix_state[0], rt.chat_prefix())
+        calls.clear()
+        rt.generate(second, 2)
+        self.assertEqual(calls, second[len(rt.chat_prefix()) :] + [7])
+        self.assertEqual(rt.prefix_state[0], rt.chat_prefix())
+        self.assertEqual(model.history, [])
+        calls.clear()
+        rt.generate([3, 4], 1)
+        self.assertEqual(calls, [3, 4])
+
+    def test_prefix_isolation(self):
+        from qwen import Decoder
+
+        model = Decoder.__new__(Decoder)
+        model.reset()
+        model.history = [1, 2]
+        model.state[1] = np.ones((2, 4))
+        model.kv[1] = np.ones((2, 2, 32, 256))
+        snapshot = model.snapshot()
+        model.restore(snapshot)
+        model.state[1].fill(0)
+        model.kv[1].fill(0)
+        model.restore(snapshot)
+        self.assertEqual(model.kv[1].shape[2], 2)
+        np.testing.assert_array_equal(model.state[1], 1)
+        np.testing.assert_array_equal(model.kv[1], 1)

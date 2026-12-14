@@ -9,6 +9,7 @@ import gguf
 import numpy as np
 
 TYPES = {
+    "IQ1_S": 50,
     "IQ1_M": 56,
     "IQ2_XXS": 66,
     "IQ2_XS": 74,
@@ -36,6 +37,7 @@ def table(name):
     cls.init_grid()
     grid = np.ascontiguousarray(cls.grid, dtype=np.float32)
     size = {
+        "IQ1_S": 16384,
         "IQ1_M": 16384,
         "IQ2_XXS": 2048,
         "IQ2_XS": 4096,

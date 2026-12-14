@@ -4,7 +4,9 @@ import argparse
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 if __name__ == "__main__":
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -69,6 +71,34 @@ def append_kv(layers, layer, pos, key, value):
     return cache[:, :, : pos + 1]
 
 
+def expose_projections(tensors, layers):
+    """Make row views for merged qwen4exp projections without repacking files."""
+    for i in range(layers):
+        prefix = f"blk.{i}."
+        for left, right, n, m in (
+            ("attn_qkv", "gate", 8192, 4096),
+            ("ssm_beta", "alpha", 32, 32),
+            ("hc_attn_down", "inject", 256, 4),
+            ("hc_ffn_down", "inject", 256, 4),
+        ):
+            merged = prefix + left + "_" + right + ".weight"
+            if merged not in tensors:
+                continue
+            t = tensors[merged]
+            if t.data.ndim != 2 or len(t.data) != n + m:
+                raise ValueError(f"Unexpected row count for {merged}")
+            for suffix, rows in [
+                (left, t.data[:n]),
+                (left.rsplit("_", 1)[0] + "_" + right, t.data[n:]),
+            ]:
+                key = prefix + suffix + ".weight"
+                if key in tensors:
+                    raise ValueError(f"Ambiguous tensor {key}")
+                tensors[key] = SimpleNamespace(
+                    data=rows, tensor_type=t.tensor_type, shape=(t.shape[0], len(rows))
+                )
+
+
 class Decoder:
     def __init__(self, trunk, table, mib=128, compact=True):
         self.compact = compact
@@ -81,7 +111,6 @@ class Decoder:
             return self.reader.fields["qwen4exp." + k].contents()
 
         for name, value in [
-            ("block_count", 40),
             ("embedding_length", 2048),
             ("expert_count", 256),
             ("expert_used_count", 8),
@@ -92,6 +121,9 @@ class Decoder:
         ]:
             if meta(name) != value:
                 raise ValueError(name)
+        if self.moe.layers != 40:
+            raise ValueError("Expected 40 trunk layers")
+        expose_projections(self.t, self.moe.layers)
         self.side = gguf.GGUFReader(table)
         self.table = next(
             t for t in self.side.tensors if t.name == "per_layer_token_embd.weight"
@@ -114,6 +146,21 @@ class Decoder:
         self.conv = {}
         self.state = {}
         self.kv = {}
+
+    def snapshot(self):
+        # Only the fixed template prefix may be saved. Exclude unused KV slots.
+        size = len(self.history)
+        keys = {i: a[:, :, :size].copy() for i, a in self.kv.items()}
+        return (
+            self.history.copy(),
+            self.ple.copy(),
+            deepcopy(self.conv),
+            deepcopy(self.state),
+            keys,
+        )
+
+    def restore(self, prefix):
+        self.history, self.ple, self.conv, self.state, self.kv = deepcopy(prefix)
 
     def weight(self, name):
         if name not in self.dense:
@@ -250,8 +297,14 @@ class Runtime:
             raise RuntimeError("Rebuild iq.c as described in QWEN.md") from exc
         self.tok = tokenizer(vocab)
         self.model = Decoder(trunk, table, mib, compact)
+        self.model_id = (
+            "qwen4-merged-iq3"
+            if "blk.0.attn_qkv_gate.weight" in self.model.t
+            else "qwen4-sc117-iq3"
+        )
         self.pool = ThreadPoolExecutor(threads)
         self.stops = {248044, 248046}
+        self.prefix_state = None
         self.head = None
         if gpu_mib:
             from q6 import SplitHead
@@ -269,12 +322,50 @@ class Runtime:
     def encode(self, text):
         return self.tok.encode(text, add_special_tokens=False).ids
 
+    def chat_prefix(self):
+        return [
+            248045,
+            8678,
+            198,
+            *self.encode("Reasoning effort is set to off."),
+            248046,
+            198,
+            248045,
+            846,
+            198,
+        ]
+
+    def message_ids(self, text):
+        """One Qwen4 user turn with thinking disabled. Encode prose separately."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Expected one nonempty message")
+        return [
+            *self.chat_prefix(),
+            *self.encode(text),
+            248046,
+            198,
+            248045,
+            74455,
+            198,
+            248068,
+            248069,
+        ]
+
     def generate(self, ids, n):
         if not ids or n < 1 or len(ids) + n > self.max_tokens:
             raise ValueError("Input plus output exceeds the short-context limit")
         model = self.model
         start = time.perf_counter()
         try:
+            prefix = self.chat_prefix() if ids[0] == 248045 else []
+            if prefix and len(ids) > len(prefix) and ids[: len(prefix)] == prefix:
+                if self.prefix_state is None:
+                    for t in prefix:
+                        model.step(t, self.pool, False)
+                    self.prefix_state = model.snapshot()
+                else:
+                    model.restore(self.prefix_state)
+                ids = ids[len(prefix) :]
             for i, t in enumerate(ids):
                 token = model.step(t, self.pool, i == len(ids) - 1)
             first = time.perf_counter()
@@ -297,7 +388,11 @@ if __name__ == "__main__":
     p.add_argument("trunk")
     p.add_argument("table")
     p.add_argument("tokenizer", type=Path)
-    p.add_argument("--prompt", action="append")
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--prompt", action="append")
+    inputs.add_argument(
+        "--message", action="append", help="Single user turn with thinking off"
+    )
     p.add_argument("--tokens", type=int, default=4)
     p.add_argument("--threads", type=int, choices=range(1, 9), default=4)
     p.add_argument("--cache-mib", type=int, default=0)
@@ -327,10 +422,11 @@ if __name__ == "__main__":
     )
     print("Loaded", flush=True)
     try:
-        for prompt in args.prompt or ["The capital of France is"]:
-            out, first, rate = engine.generate(engine.encode(prompt), args.tokens)
+        for prompt in args.message or args.prompt or ["The capital of France is"]:
+            ids = engine.message_ids(prompt) if args.message else engine.encode(prompt)
+            out, first, rate = engine.generate(ids, args.tokens)
             if args.show_ids:
-                print("Generated IDs", out)
+                print("Prompt tokens", len(ids), "Generated IDs", out)
             print(
                 repr(engine.decode(out)),
                 len(out),

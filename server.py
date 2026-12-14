@@ -19,22 +19,38 @@ MODELS = {
 QWEN = "qwen4-sc117-iq3"
 
 
-def completion(data, engine):
+def completion(data, engine, chat=False):
+    name = getattr(engine, "model_id", QWEN)
     if (
         not isinstance(data, dict)
-        or data.get("model") != QWEN
+        or data.get("model") != name
         or data.get("stream")
         or data.get("temperature", 0) != 0
     ):
         raise ValueError
     prompt = data.get("prompt")
     n = data.get("max_tokens", 8)
-    if not isinstance(prompt, str) or type(n) != int or not 1 <= n <= 64:
+    if type(n) != int or not 1 <= n <= 64:
         raise ValueError
-    ids = engine.encode(prompt)
+    if chat:
+        messages = data.get("messages")
+        if (
+            not isinstance(messages, list)
+            or len(messages) != 1
+            or not isinstance(messages[0], dict)
+            or messages[0].get("role") != "user"
+            or data.get("reasoning_effort", "off") != "off"
+            or data.get("tools")
+        ):
+            raise ValueError
+        ids = engine.message_ids(messages[0].get("content"))
+    else:
+        if not isinstance(prompt, str):
+            raise ValueError
+        ids = engine.encode(prompt)
     if not ids or len(ids) + n > engine.max_tokens:
         raise ValueError
-    return QWEN, ids, n
+    return name, ids, n
 
 
 def prepare(data):
@@ -159,7 +175,8 @@ class Chat(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         engine = self.server.engine
-        if self.path != ("/v1/completions" if engine else "/v1/chat/completions"):
+        chat = self.path == "/v1/chat/completions"
+        if not chat and not (engine and self.path == "/v1/completions"):
             return self.error(404, "Unknown route")
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -169,11 +186,11 @@ class Chat(BaseHTTPRequestHandler):
             ):
                 raise ValueError
             data = json.loads(self.rfile.read(length))
-            model, ids, n = completion(data, engine) if engine else prepare(data)
+            model, ids, n = completion(data, engine, chat) if engine else prepare(data)
         except (ValueError, RecursionError, TypeError):
             return self.error(
                 400,
-                "Use a short text prompt, 1–64 output tokens and at most 2049 total tokens."
+                "Use a text prompt or one user message with thinking off, 1–64 output tokens and at most 2049 total tokens."
                 if engine
                 else "Check model, text messages and context. Only non-streaming greedy generation is supported.",
             )
@@ -201,10 +218,11 @@ class Chat(BaseHTTPRequestHandler):
             if result[-1] in (engine.stops if engine else {2})
             else "length",
         }
-        if engine:
-            choice["text"] = engine.decode(result)
+        text = engine.decode(result) if engine else tok.decode(result)
+        if chat:
+            choice["message"] = {"role": "assistant", "content": text}
         else:
-            choice["message"] = {"role": "assistant", "content": tok.decode(result)}
+            choice["text"] = text
         stats = self.server.totals
         stats["requests"] += 1
         stats["input"] += len(ids)
@@ -225,7 +243,7 @@ class Chat(BaseHTTPRequestHandler):
             {
                 "id": "chatcmpl-" + uuid.uuid4().hex,
                 "created": int(time.time()),
-                "object": "text_completion" if engine else "chat.completion",
+                "object": "chat.completion" if chat else "text_completion",
                 "model": model,
                 "choices": [choice],
                 "usage": {
@@ -242,7 +260,7 @@ class LocalServer(HTTPServer):
 
     @property
     def names(self):
-        return [QWEN] if self.engine else list(MODELS)
+        return [getattr(self.engine, "model_id", QWEN)] if self.engine else list(MODELS)
 
     model_path = None
     threads = 1

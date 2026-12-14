@@ -42,6 +42,13 @@ static inline float block_dot(int kind, const uint8_t *p, const float *x,
     unsigned idx = 0, idx2 = 0, sign = 0;
     float factor = 1, delta = 0;
     switch (kind) {
+    case 50: {
+      unsigned code = u16(p + 34 + 2 * (j / 4));
+      idx = p[2 + j] + 256 * ((code >> (3 * (j % 4))) & 7);
+      factor = 1 + 2 * ((code >> 12) & 7);
+      delta = (code & 32768) ? -0.125f : 0.125f;
+      break;
+    }
     case 56: {
       unsigned hi = nibble(p + 32, j);
       idx = p[j] + 256 * (hi & 7);
@@ -120,8 +127,8 @@ EXPORT int iq_mv(int kind, int rows, int cols, const uint8_t *packed,
                  float *out) {
   if (rows < 1 || cols < 1 || cols % 256)
     return 0;
-  if (kind != 56 && kind != 66 && kind != 74 && kind != 82 && kind != 98 &&
-      kind != 110)
+  if (kind != 50 && kind != 56 && kind != 66 && kind != 74 && kind != 82 &&
+      kind != 98 && kind != 110)
     return 0;
   for (int r = 0; r < rows; r++) {
     float sum = 0;
