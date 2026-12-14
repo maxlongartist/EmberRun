@@ -13,6 +13,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from moe import Experts, sigmoid
+from packed import DENSE_TYPES, PackedMatrix, recurrent_product
 
 
 def rms(x):
@@ -52,9 +53,11 @@ def delta_step(state, q, k, v, decay, beta):
 
 
 class Decoder:
-    def __init__(self, trunk, table, mib=128):
+    def __init__(self, trunk, table, mib=128, compact=True):
+        self.compact = compact
+        self.pool = None
         self.reader = gguf.GGUFReader(trunk)
-        self.moe = Experts(self.reader, mib)
+        self.moe = Experts(self.reader, mib, compact)
         self.t = self.moe.t
 
         def meta(k):
@@ -97,7 +100,14 @@ class Decoder:
     def weight(self, name):
         if name not in self.dense:
             t = self.t[name]
-            if t.data.ndim == 2 and len(t.data) > 4096:
+            if (
+                self.compact
+                and t.data.ndim == 2
+                and t.tensor_type.name in DENSE_TYPES
+                and t.data.nbytes >= 65536
+            ):
+                a = PackedMatrix(t, self.pool)
+            elif t.data.ndim == 2 and len(t.data) > 4096:
                 a = np.empty(tuple(map(int, t.shape[::-1])), dtype="f4")
                 for i in range(0, len(a), 2048):
                     a[i : i + 2048] = gguf.dequantize(
@@ -148,9 +158,8 @@ class Decoder:
         beta = sigmoid(w("ssm_beta.weight") @ x)
         alpha = w("ssm_alpha.weight") @ x + w("ssm_dt.bias")
         decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
-        y = delta_step(
-            self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
-        )
+        delta = recurrent_product if self.compact else delta_step
+        y = delta(self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta)
         z = sigmoid(w("attn_gate.weight") @ x)
         return w("ssm_out.weight") @ ((rms(y) * w("ssm_norm.weight")).ravel() * z)
 
@@ -161,9 +170,12 @@ class Decoder:
         q = rotary(rms(q) * w("q_norm"), pos)
         k = rotary(rms((w("k") @ x).reshape(2, 256)) * w("k_norm"), pos)
         v = (w("v") @ x).reshape(2, 256)
-        past = self.kv.setdefault(i, [])
-        past.append((k, v))
-        keys, values = np.stack(past).transpose(1, 2, 0, 3)
+        if i not in self.kv:
+            self.kv[i] = np.empty((2, 2, 128, 256), dtype=np.float32)
+        cache = self.kv[i]
+        cache[0, :, pos] = k
+        cache[1, :, pos] = v
+        keys, values = cache[:, :, : pos + 1]
         logits = q.reshape(2, 8, 256) @ keys.transpose(0, 2, 1) / 16
         prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
         prob /= prob.sum(axis=-1, keepdims=True)
@@ -172,6 +184,7 @@ class Decoder:
     def step(self, token, pool, predict=True):
         if len(self.history) >= 128 or not 0 <= token < 248320:
             raise ValueError("Unsupported context or token")
+        self.pool = pool
         self.history.append(token)
         t = self.t["token_embd.weight"]
         h = np.tile(gguf.dequantize(t.data[token : token + 1], t.tensor_type), (4, 1))
@@ -210,12 +223,18 @@ def tokenizer(path):
 
 
 class Runtime:
-    def __init__(self, trunk, table, vocab, threads=4, mib=0):
-        from packed import native
+    def __init__(self, trunk, table, vocab, threads=4, mib=0, compact=True):
+        from packed import delta_native, dense_native, native
 
-        native()
+        try:
+            native()
+            if compact:
+                dense_native()
+                delta_native()
+        except (AttributeError, OSError) as exc:
+            raise RuntimeError("Rebuild iq.c as described in QWEN.md") from exc
         self.tok = tokenizer(vocab)
-        self.model = Decoder(trunk, table, mib)
+        self.model = Decoder(trunk, table, mib, compact)
         self.pool = ThreadPoolExecutor(threads)
         self.stops = {248044, 248046}
 
@@ -257,14 +276,27 @@ if __name__ == "__main__":
     p.add_argument("--tokens", type=int, default=4)
     p.add_argument("--threads", type=int, choices=range(1, 9), default=4)
     p.add_argument("--cache-mib", type=int, default=0)
+    p.add_argument(
+        "--expanded",
+        action="store_true",
+        help="Use expanded dense weights and NumPy recurrence for comparison",
+    )
+    p.add_argument("--show-ids", action="store_true")
     args = p.parse_args()
     engine = Runtime(
-        args.trunk, args.table, args.tokenizer, args.threads, args.cache_mib
+        args.trunk,
+        args.table,
+        args.tokenizer,
+        args.threads,
+        args.cache_mib,
+        not args.expanded,
     )
     print("Loaded", flush=True)
     try:
         for prompt in args.prompt or ["The capital of France is"]:
             out, first, rate = engine.generate(engine.encode(prompt), args.tokens)
+            if args.show_ids:
+                print("Generated IDs", out)
             print(
                 repr(engine.decode(out)),
                 len(out),

@@ -6,9 +6,9 @@ EmberRun can finish a sentence on CPU with the SC117 35B-A3B IQ3_XXS checkpoint.
 
 - A trusted, prepared `qwen4exp` trunk GGUF with 40 layers, 256 routed experts per layer and eight active experts. The tested layout uses the Strata trunk and the matching original second GGUF shard containing `per_layer_token_embd.weight`.
 - The matching tokenizer directory containing `vocab.json` and `merges.txt`. EmberRun uses byte-level BPE with a vocabulary sanity check. Special tokens and chat formatting are unverified.
-- Substantial free host memory. Allow roughly 10 GiB for expanded dense and shared weights alone, plus mapped pages, recurrent state and temporary buffers. A zero expert cache still uses the OS page cache. The SmolLM2 resident budget does not apply.
+- Substantial free host memory. The packed default keeps most dense weights in mapped GGUF pages. Allow room for those pages, recurrent state and temporary buffers. A zero expert cache still uses the OS page cache. The SmolLM2 resident budget does not apply.
 
-Install the Python dependencies with `python -m pip install -r requirements.txt`. Build the native library from the project root using a compiler with C11 and `_Float16` support. Choose one command for your target.
+Install the Python dependencies with `python -m pip install -r requirements.txt`. Rebuild the native library after upgrading. Build it from the project root using a compiler with C11 and `_Float16` support. Choose one command for your target.
 
 ```sh
 # Apple Silicon
@@ -41,7 +41,32 @@ Requests run serially. Each resets prompt history, attention and recurrent state
 
 The decoder combines per-layer embeddings, hyper-connections, recurrent delta layers, short dense attention, routed experts and a shared expert. It evaluates at most 128 positions and predicts one final token. Prompt plus requested output must fit in 129 tokens, with 1–64 output tokens via HTTP. Only greedy raw completions are supported. Long-context sparse attention, streaming, chat and GPU offload remain future work.
 
-## Measurements
+## Packed CPU mode
+
+The default uses native Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS matrix products for large dense and shared weights, a fused recurrent update and preallocated attention history. Add `--expanded` to qwen.py for the previous FP32 dense and NumPy recurrence path. Both paths use packed routed experts.
+
+Run this twice, adding `--expanded` on the second launch. Allow extra memory for the comparison.
+
+```sh
+python qwen.py trunk.gguf table.gguf tokenizer_dir --show-ids --tokens 5 \
+  --prompt "The capital of France is" --prompt "The capital of France is" \
+  --prompt "The opposite of hot is" --prompt "A short story about a dog"
+```
+
+Measured on a Windows Ryzen 7 7840HS with four workers and a zero MiB explicit expert cache. Each mode ran in a separate process. The packed run went first. All 20 generated IDs matched across the two modes, including the repeated prompt. This checks regression against EmberRun only.
+
+| Metric | Expanded | Packed |
+|---|---:|---:|
+| Dense and shared cache payload | 8,708 MiB | 208 MiB |
+| Windows private bytes after last request | 9,702 MiB | 1,182 MiB |
+| Peak working set across four requests | 14,682 MiB | 6,178 MiB |
+| First prompt time to first token | 32.52 s | 3.58 s |
+| Repeated prompt time to first token | 2.97 s | 2.79 s |
+| Median of four decode rates | 1.50 tok/s | 1.64 tok/s |
+
+Private bytes measure committed private memory. Working set includes resident file mappings and can grow as more experts are touched. The payload figures count cached arrays, excluding packed views. Timing starts after runtime setup and tokenization. Each rate covers four decode steps. OS caches were uncontrolled and the sample is small.
+
+## Earlier dashboard measurements with expanded weights
 
 Two consecutive dashboard API calls on a Ryzen 7 7840HS running Windows, four workers, no explicit expert cache, five input tokens and five generated tokens each.
 

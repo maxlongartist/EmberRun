@@ -9,7 +9,7 @@ import gguf
 import numpy as np
 
 from experts import ExpertCache
-from packed import TYPES, product
+from packed import DENSE_TYPES, TYPES, PackedMatrix, product
 
 
 def sigmoid(x):
@@ -30,7 +30,8 @@ def gated(mv, x):
 
 
 class Experts:
-    def __init__(self, reader, mib=16):
+    def __init__(self, reader, mib=16, compact=False):
+        self.compact = compact
         if reader.fields["general.architecture"].contents() != "qwen4exp":
             raise ValueError("Expected qwen4exp")
         self.t = {t.name: t for t in reader.tensors}
@@ -70,7 +71,9 @@ class Experts:
         outputs = map(expert, jobs) if pool is None else pool.map(expert, jobs)
         if layer not in self.shared:
             self.shared[layer] = [
-                gguf.dequantize(t.data, t.tensor_type)
+                PackedMatrix(t)
+                if self.compact and t.tensor_type.name in DENSE_TYPES
+                else gguf.dequantize(t.data, t.tensor_type)
                 for t in self.mats(layer, "shexp")
             ]
         y = gated(lambda i, v: self.shared[layer][i] @ v, x)

@@ -131,3 +131,140 @@ EXPORT int iq_mv(int kind, int rows, int cols, const uint8_t *packed,
   }
   return 1;
 }
+
+// Dense GGUF products. Decode one 16-value group into registers at a time.
+// The format tag is the byte stride of a block (32 weights for Q8_0,
+// 256 for all other formats). No persistent unpacked matrix is needed.
+static inline float dense_row(int kind, int cols, const uint8_t *p,
+                              const float *x) {
+  static const int8_t nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                1,    13,   25,  38,  53,  69,  89,  113};
+  int block = kind == 34 ? 32 : 256;
+#ifdef __AVX2__
+  __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+#else
+  float acc[16] = {0};
+#endif
+  for (int b = 0; b < cols; b += block, p += kind) {
+    float d = scale(u16(p + (kind == 210 ? 208 : 0)));
+    for (int i = 0; i < block; i += 16) {
+      int g = i / 32;
+      float mul = d, sub = 0;
+      const uint8_t *lo = p + (kind == 34 ? 2 + i : 0), *hi = p;
+      int shift = 0, top = 0;
+      if (kind == 210) { // Q6_K, four groups per high-bit plane
+        mul *= (int8_t)p[192 + i / 16];
+        lo = p + (i / 128) * 64 + i % 64;
+        hi = p + 128 + (i / 128) * 32 + i % 32;
+        shift = (g & 2) * 2;
+        top = (g & 3) * 2;
+        sub = 32 * mul;
+      } else if (kind == 136) { // IQ4_XS
+        int s = nibble(p + 4, g) | (((u16(p + 2) >> (2 * g)) & 3) << 4);
+        mul *= s - 32;
+        lo = p + 8 + 16 * g;
+        shift = (i % 32) / 4;
+      } else if (kind != 34) { // Q4_K or Q5_K
+        const uint8_t *s = p + 4 + g % 4;
+        int sc = g < 4 ? s[0] & 63 : (s[8] & 15) | ((s[0] >> 2) & 48);
+        int m = g < 4 ? s[4] & 63 : (s[8] >> 4) | ((s[4] >> 2) & 48);
+        mul *= sc;
+        sub = scale(u16(p + 2)) * m;
+        hi = p + 16 + i % 32;
+        lo = hi + (kind == 176 ? 32 : 0) + 32 * (g / 2);
+        shift = (g & 1) * 4;
+        top = g;
+      }
+#ifdef __AVX2__
+      __m128i q = _mm_loadu_si128((const __m128i *)lo);
+      if (kind != 34) {
+        q = _mm_and_si128(_mm_srl_epi16(q, _mm_cvtsi32_si128(shift)),
+                          _mm_set1_epi8(15));
+        if (kind == 136)
+          q = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)nl), q);
+        if (kind == 176 || kind == 210) {
+          __m128i h = _mm_loadu_si128((const __m128i *)hi);
+          h = _mm_srl_epi16(h, _mm_cvtsi32_si128(top));
+          h = _mm_and_si128(h, _mm_set1_epi8(kind == 210 ? 3 : 1));
+          q = _mm_or_si128(q, _mm_slli_epi16(h, 4));
+        }
+      }
+      for (int j = 0; j < 2; j++) {
+        __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+        v = _mm256_sub_ps(_mm256_mul_ps(v, _mm256_set1_ps(mul)),
+                          _mm256_set1_ps(sub));
+        acc[j] = _mm256_add_ps(
+            acc[j], _mm256_mul_ps(v, _mm256_loadu_ps(x + b + i + j * 8)));
+        q = _mm_srli_si128(q, 8);
+      }
+#else
+      for (int j = 0; j < 16; j++) {
+        int q = (lo[j] >> shift) & 15;
+        if (kind == 34)
+          q = (int8_t)lo[j];
+        if (kind == 136)
+          q = nl[q];
+        if (kind == 176 || kind == 210)
+          q |= ((hi[j] >> top) & (kind == 210 ? 3 : 1)) << 4;
+        acc[j] += (q * mul - sub) * x[b + i + j];
+      }
+#endif
+    }
+  }
+#ifdef __AVX2__
+  __m256 sum = _mm256_add_ps(acc[0], acc[1]);
+  __m128 v =
+      _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+  v = _mm_hadd_ps(v, v);
+  return _mm_cvtss_f32(_mm_hadd_ps(v, v));
+#else
+  float sum = 0;
+  for (int j = 0; j < 16; j++)
+    sum += acc[j];
+  return sum;
+#endif
+}
+
+EXPORT int dense_mv(int kind, int rows, int cols, const uint8_t *p,
+                    const float *x, float *out) {
+  if (kind != 34 && kind != 136 && kind != 144 && kind != 176 && kind != 210)
+    return 0;
+  int block = kind == 34 ? 32 : 256;
+  if (rows < 1 || cols < 1 || cols > 65536 || cols % block)
+    return 0;
+  for (int r = 0; r < rows; r++, p += cols / block * kind)
+    out[r] = dense_row(kind, cols, p, x);
+  return 1;
+}
+
+// Recurrent state is [heads, key, value]. Fuse decay with the key
+// projection, then fuse the rank-one update with the query projection.
+EXPORT void delta128(int heads, float *restrict state, const float *q,
+                     const float *k, const float *v, const float *decay,
+                     const float *beta, float *restrict out) {
+  for (int h = 0; h < heads; h++) {
+    float residual[128] = {0};
+    float *s = state + h * 128 * 128;
+    float *y = out + h * 128;
+    for (int i = 0; i < 128; i++) {
+      float key = k[h * 128 + i];
+      for (int j = 0; j < 128; j++) {
+        s[128 * i + j] *= decay[h];
+        residual[j] += s[128 * i + j] * key;
+      }
+    }
+    for (int j = 0; j < 128; j++) {
+      residual[j] = (v[h * 128 + j] - residual[j]) * beta[h];
+      y[j] = 0;
+    }
+    for (int i = 0; i < 128; i++) {
+      float key = k[h * 128 + i], query = q[h * 128 + i];
+      for (int j = 0; j < 128; j++) {
+        s[128 * i + j] += key * residual[j];
+        y[j] += s[128 * i + j] * query;
+      }
+    }
+    for (int j = 0; j < 128; j++)
+      y[j] *= 0.08838834764831845f;
+  }
+}

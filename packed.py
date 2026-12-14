@@ -79,3 +79,96 @@ def product(a, kind, x):
     ):
         raise RuntimeError("Invalid native product")
     return y
+
+
+DENSE_TYPES = {"Q8_0": 34, "IQ4_XS": 136, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210}
+
+
+@lru_cache
+def dense_native():
+    func = ct.CDLL(str(LIB)).dense_mv
+    func.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 3
+    func.restype = ct.c_int
+    return func
+
+
+class PackedMatrix:
+    """Read-only view. nbytes counts additional expanded storage only."""
+
+    nbytes = 0
+
+    def __init__(self, tensor, pool=None):
+        self.data = a = tensor.data
+        self.kind = DENSE_TYPES[tensor.tensor_type.name]
+        block = 32 if self.kind == 34 else 256
+        if (
+            a.dtype != np.uint8
+            or a.ndim != 2
+            or not a.flags.c_contiguous
+            or sys.byteorder != "little"
+            or a.shape[1] % self.kind
+        ):
+            raise ValueError("Invalid packed dense matrix")
+        self.rows = a.shape[0]
+        self.cols = a.shape[1] // self.kind * block
+        if not (0 < self.rows <= 1_000_000 and 0 < self.cols <= 65536):
+            raise ValueError("Invalid packed dense dimensions")
+        self.pool = pool
+        self.fn = dense_native()
+
+    def __matmul__(self, x):
+        if x.shape != (self.cols,):
+            raise ValueError("Dense vector shape mismatch")
+        x = np.require(x, dtype=np.float32, requirements=["C", "A"])
+        out = np.empty(self.rows, dtype=np.float32)
+
+        def run(start):
+            if not self.fn(
+                self.kind,
+                min(chunk, self.rows - start),
+                self.cols,
+                self.data.ctypes.data + start * self.data.strides[0],
+                x.ctypes.data,
+                out.ctypes.data + start * out.itemsize,
+            ):
+                raise RuntimeError("Invalid dense product")
+
+        chunk = self.rows
+        if self.pool and self.data.nbytes >= 4 * 1024 * 1024:
+            chunk = max(1, self.rows // 4)
+            list(self.pool.map(run, range(0, self.rows, chunk)))
+        else:
+            run(0)
+        return out
+
+
+@lru_cache
+def delta_native():
+    func = ct.CDLL(str(LIB)).delta128
+    func.argtypes = [ct.c_int] + [ct.c_void_p] * 7
+    func.restype = None
+    return func
+
+
+def recurrent_product(state, q, k, v, decay, beta):
+    heads = len(state)
+    if (
+        state.shape != (heads, 128, 128)
+        or not 1 <= heads <= 256
+        or state.dtype != np.float32
+        or not state.flags.carray
+        or any(t.shape != (heads, 128) for t in (q, k, v))
+        or any(t.shape != (heads,) for t in (decay, beta))
+    ):
+        raise ValueError("Invalid recurrent state or vectors")
+    inputs = [
+        np.require(t, dtype=np.float32, requirements=["A", "C"])
+        for t in (q, k, v, decay, beta)
+    ]
+    if any(np.may_share_memory(state, t) for t in inputs):
+        raise ValueError("Recurrent state must not overlap inputs")
+    out = np.empty((heads, 128), dtype=np.float32)
+    delta_native()(
+        heads, state.ctypes.data, *(t.ctypes.data for t in inputs), out.ctypes.data
+    )
+    return out
