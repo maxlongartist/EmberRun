@@ -9,7 +9,7 @@ EmberRun can finish a sentence on CPU with the SC117 35B-A3B IQ3_XXS checkpoint.
 - The matching tokenizer directory containing `vocab.json` and `merges.txt`. EmberRun uses byte-level BPE with a vocabulary sanity check. Only the fixed thinking-off template has been exercised. Tokenization can differ from the original tokenizer, particularly on multilingual input.
 - Substantial free host memory. The packed default keeps most dense weights in mapped GGUF pages. Allow room for those pages, recurrent state and temporary buffers. A zero expert cache still uses the OS page cache. The SmolLM2 resident budget does not apply.
 
-Install the Python dependencies with `python -m pip install -r requirements.txt`. Rebuild the native library after upgrading. Build it from the project root using a compiler with C11 and `_Float16` support. Choose one command for your target.
+Install the Python dependencies with `python -m pip install -r requirements.txt`. Rebuild the native library after upgrading. Packed decoding now requires the conv_window and delta_window entry points. Build it from the project root using a compiler with C11 and `_Float16` support. Choose one command for your target.
 
 ```sh
 # Apple Silicon
@@ -74,6 +74,24 @@ On the RTX 4060 Laptop with the Ryzen 7 7840HS, each test used four workers, 2,0
 Median decode was 7.418 tokens/s with MTP versus 6.663 in the earlier run. Generation slowed slightly on the story. A separate three-token run on the B-tree prompt accepted 78 of 146 proposals, matched the greedy hash and reached 6.666 tokens/s. Wider windows can waste verification work on discarded tokens. These were separate runs on the same laptop with uncontrolled clocks and page cache. Compare against the default on your workload before enabling MTP. Matching these prompts does not establish general equivalence because batched floating-point operations can round differently.
 
 The [Strata prediction chain](https://github.com/Niko1221/Strata/blob/53f58154dc32c889d34be7ccd2a0985fc4fa97c7/engine/src/q4lite/q4_mtp.hpp) and [PolyStrata's GGUF implementation](https://github.com/simplexai-labs/PolyStrata/blob/main/engine/src/poly/qwen4.cu) informed this implementation. EmberRun follows the merged checkpoint's per-stream normalization and concatenated embedding and hidden-state projection.
+
+## Native recurrent batches
+
+The packed decoder handles one to four tokens per C call for the four-tap convolution and the recurrent delta update. The delta kernel completes each head across all rows before moving to the next head. It reads the shared query and key vectors directly and saves only the intermediate states needed to roll back speculative tokens. The expanded reference decoder retains the sequential NumPy implementation.
+
+After compiling iq.c, run `python -m unittest test_window` to compare outputs, convolution history and every speculative checkpoint against single-token updates. The tests cover batch sizes one through four and reject invalid or overlapping checkpoint buffers.
+
+### Comparison with 2b668fd
+
+For both builds, run the 128-token benchmark command above with `--mtp 1`. Each build ran once on the same RTX 4060 Laptop and Ryzen 7 7840HS using Heretic IQ3_XXS with BF16 per-layer embeddings. The previous build ran first. All three output hashes and proposal counts matched. Times are local, excluding HTTP, startup and tokenization.
+
+| Prompt | Previous tok/s | Native batch tok/s | Previous first / total s | Native first / total s | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|
+| B-tree | 7.200 | 7.836 | 7.263 / 24.909 | 6.769 / 22.982 | 55 / 71 |
+| Linked lists | 8.176 | 9.029 | 2.832 / 18.373 | 2.273 / 16.344 | 61 / 66 |
+| Story | 6.735 | 7.385 | 2.897 / 21.758 | 2.467 / 19.672 | 43 / 83 |
+
+Median decode increased from 7.200 to 7.836 tokens/s (+8.8%). The three requests totaled 65.040 seconds before and 58.998 seconds after. Treat this as a small sample. Run order, cache warmth and clock speeds were uncontrolled, and a brief CPU kernel test ran during the baseline process.
 
 ## Prompt batching and expert offload
 

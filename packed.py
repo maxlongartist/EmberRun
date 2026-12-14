@@ -194,3 +194,72 @@ def project(weight, rows):
     if hasattr(weight, "batch"):
         return weight.batch(rows)
     return np.stack([weight @ row for row in rows])
+
+
+@lru_cache
+def window_native():
+    lib = ct.CDLL(str(LIB))
+    lib.conv_window.argtypes = [ct.c_int] + [ct.c_void_p] * 5
+    lib.delta_window.argtypes = [ct.c_int] + [ct.c_void_p] * 6
+    lib.conv_window.restype = lib.delta_window.restype = ct.c_int
+    return lib
+
+
+def _address(a, shape, writable=False):
+    if (
+        a.shape != shape
+        or a.dtype != np.float32
+        or not a.flags.c_contiguous
+        or not a.flags.aligned
+        or (writable and not a.flags.writeable)
+    ):
+        raise ValueError("Invalid recurrent window buffer")
+    return a.ctypes.data
+
+
+def _destinations(arrays, shape, count, active):
+    if not arrays:
+        return None
+    if len(arrays) != count - 1:
+        raise ValueError("Invalid recurrent checkpoint count")
+    for i, a in enumerate(arrays):
+        if any(np.may_share_memory(a, other) for other in (*active, *arrays[:i])):
+            raise ValueError("Recurrent checkpoints must use separate storage")
+    return (ct.c_void_p * len(arrays))(*(_address(a, shape, True) for a in arrays))
+
+
+def conv_window(history, vectors, weights, saved=()):
+    count = len(vectors)
+    if not 1 <= count <= 4 or np.may_share_memory(history, vectors):
+        raise ValueError("Invalid convolution batch")
+    out = np.empty((count, 8192), dtype="f4")
+    if not window_native().conv_window(
+        count,
+        _address(history, (4, 8192), True),
+        _address(vectors, out.shape),
+        _address(weights, (8192, 4)),
+        out.ctypes.data,
+        _destinations(saved, (4, 8192), count, (history, vectors, weights)),
+    ):
+        raise RuntimeError("Invalid convolution window")
+    return out
+
+
+def delta_window(state, qkv, decay, beta, saved=()):
+    count = len(qkv)
+    if not 1 <= count <= 4 or any(
+        np.may_share_memory(state, a) for a in (qkv, decay, beta)
+    ):
+        raise ValueError("Invalid recurrent batch")
+    out = np.empty((count, 32, 128), dtype="f4")
+    if not window_native().delta_window(
+        count,
+        _address(state, (32, 128, 128), True),
+        _address(qkv, (count, 64, 128)),
+        _address(decay, (count, 32)),
+        _address(beta, (count, 32)),
+        out.ctypes.data,
+        _destinations(saved, (32, 128, 128), count, (state, qkv, decay, beta)),
+    ):
+        raise RuntimeError("Invalid delta window")
+    return out

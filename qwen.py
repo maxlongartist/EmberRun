@@ -16,7 +16,7 @@ from tokenizers import Tokenizer
 
 from dense_gpu import group
 from moe import Experts, sigmoid
-from packed import DENSE_TYPES, PackedMatrix, project, recurrent_product
+from packed import DENSE_TYPES, PackedMatrix, conv_window, delta_window, project
 
 MAX_POSITIONS = 2048
 
@@ -232,6 +232,35 @@ class Decoder:
         pair = w("attn_qkv.weight"), w("attn_gate.weight")
         both = group(pair, x) if self.store else None
         vectors = both[0] if both else project(pair[0], x)
+        if self.compact:
+            for checkpoint in self.checkpoints:
+                if i not in checkpoint["state"]:
+                    checkpoint["conv"][i] = np.empty_like(conv)
+                    checkpoint["state"][i] = np.empty_like(self.state[i])
+            a = conv_window(
+                conv,
+                vectors,
+                w("ssm_conv1d.weight"),
+                [c["conv"][i] for c in self.checkpoints],
+            )
+            qkv = (a * sigmoid(a)).reshape(len(x), 64, 128)
+            qk = qkv[:, :32]
+            qk /= np.sqrt((qk * qk).sum(axis=-1, keepdims=True) + 1e-6)
+            # Keep the original per-row BLAS reduction order.
+            bw, aw = w("ssm_beta.weight"), w("ssm_alpha.weight")
+            beta = sigmoid(np.array([bw @ row for row in x]))
+            alpha = np.array([aw @ row for row in x]) + w("ssm_dt.bias")
+            decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
+            y = delta_window(
+                self.state[i],
+                qkv,
+                decay,
+                beta,
+                [c["state"][i] for c in self.checkpoints],
+            )
+            values = (rms(y) * w("ssm_norm.weight")).reshape(len(x), -1)
+            gate = sigmoid(both[1] if both else project(pair[1], x))
+            return project(w("ssm_out.weight"), values * gate)
         for row, qkv in zip(x, vectors, strict=True):
             conv[:-1] = conv[1:]
             conv[-1] = qkv
@@ -242,17 +271,9 @@ class Decoder:
             beta = sigmoid(w("ssm_beta.weight") @ row)
             alpha = w("ssm_alpha.weight") @ row + w("ssm_dt.bias")
             decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
-            delta = recurrent_product if self.compact else delta_step
-            y = delta(
+            y = delta_step(
                 self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
             )
-            if len(results) < len(self.checkpoints):
-                checkpoint = self.checkpoints[len(results)]
-                if i not in checkpoint["state"]:
-                    checkpoint["conv"][i] = np.empty_like(conv)
-                    checkpoint["state"][i] = np.empty_like(self.state[i])
-                np.copyto(checkpoint["conv"][i], conv)
-                np.copyto(checkpoint["state"][i], self.state[i])
             results.append((rms(y) * w("ssm_norm.weight")).ravel())
         gate = sigmoid(both[1] if both else project(pair[1], x))
         return project(w("ssm_out.weight"), np.stack(results) * gate)
@@ -394,14 +415,14 @@ class Runtime:
         draft=0,
         mtp=0,
     ):
-        from packed import delta_native, dense_native, native
+        from packed import dense_native, native, window_native
 
         try:
             native()
             if compact:
                 dense_native()
                 dense_native(True)
-                delta_native()
+                window_native()
         except (AttributeError, OSError) as exc:
             raise RuntimeError("Rebuild iq.c as described in QWEN.md") from exc
         if batch not in (1, 2, 3, 4):

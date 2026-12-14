@@ -8,7 +8,7 @@
 
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
-**Qwen4 performance** — [Four-token prompt batching and optional CUDA experts](QWEN_BATCH.md) reduced first-token latency in short laptop tests. The CPU path is the default. [CUDA dense weights and expert caching](QWEN_BATCH.md#resident-weights) are opt-in. On a Ryzen 7 7840HS with an RTX 4060 Laptop GPU, [asynchronous expert evaluation](QWEN_BATCH.md#asynchronous-expert-results) reached a median 6.66 tokens/s across three 128-token responses. Rebuild both CUDA DLLs after upgrading. The dashboard streams Qwen4 responses and tracks cache usage. [Embedded multi-token prediction](QWEN.md#embedded-multi-token-prediction) is available for the merged Heretic checkpoint. [128-token benchmarks](COMPARISON.md) show a substantial gap to PolyStrata.
+**Qwen4 performance** — [Four-token prompt batching and optional CUDA experts](QWEN_BATCH.md) reduced first-token latency in short laptop tests. The CPU path is the default. [CUDA dense weights and expert caching](QWEN_BATCH.md#resident-weights) are opt-in. On a Ryzen 7 7840HS with an RTX 4060 Laptop GPU, [native recurrent batches](QWEN.md#native-recurrent-batches) with one-token prediction reached a median 7.84 tokens/s across three 128-token responses. Rebuild both CUDA DLLs after upgrading. The dashboard streams Qwen4 responses and tracks cache usage. [Embedded multi-token prediction](QWEN.md#embedded-multi-token-prediction) is available for the merged Heretic checkpoint. [128-token benchmarks](COMPARISON.md) show a substantial gap to PolyStrata.
 
 ## SmolLM2 checkpoint support
 

@@ -276,3 +276,55 @@ EXPORT void delta128(int heads, float *restrict state, const float *q,
       y[j] *= 0.08838834764831845f;
   }
 }
+
+// Apply all four taps in chronological order. The active history is updated
+// only after all rows have consumed the original taps.
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
+EXPORT int conv_window(int count, float *history, const float *vectors,
+                       const float *weights, float *out, float **saved) {
+  if (count < 1 || count > 4)
+    return 0;
+  const int n = 8192;
+  const float *rows[8] = {history, history + n, history + 2 * n,
+                          history + 3 * n};
+  for (int t = 0; t < count; ++t) {
+    rows[t + 4] = vectors + t * n;
+    const float **window = rows + t + 1;
+    if (saved && t + 1 < count) {
+      for (int i = 0; i < 4; ++i)
+        memcpy(saved[t] + n * i, window[i], n * sizeof(float));
+    }
+    for (int j = 0; j < n; ++j) {
+      float a = window[0][j] * weights[4 * j];
+      a += window[1][j] * weights[4 * j + 1];
+      a += window[2][j] * weights[4 * j + 2];
+      out[t * n + j] = a + window[3][j] * weights[4 * j + 3];
+    }
+  }
+  memmove(history, history + count * n, (4 - count) * n * sizeof(float));
+  memcpy(history + (4 - count) * n, vectors, count * n * sizeof(float));
+  return 1;
+}
+
+// Each head's 64 KiB state stays hot for the complete verification window.
+// The two sets of 16 value heads share query/key heads in the same order.
+EXPORT int delta_window(int count, float *state, const float *qkv,
+                        const float *decay, const float *beta, float *out,
+                        float **saved) {
+  if (count < 1 || count > 4)
+    return 0;
+  for (int h = 0; h < 32; ++h) {
+    float *s = state + h * 128 * 128;
+    for (int t = 0; t < count; ++t) {
+      int row = t * 32 + h;
+      const float *q = qkv + t * 8192 + (h % 16) * 128;
+      const float *v = qkv + t * 8192 + 4096 + h * 128;
+      delta128(1, s, q, q + 2048, v, decay + row, beta + row, out + row * 128);
+      if (saved && t + 1 < count)
+        memcpy(saved[t] + h * 128 * 128, s, 128 * 128 * sizeof(float));
+    }
+  }
+  return 1;
+}
