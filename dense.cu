@@ -366,11 +366,13 @@ EXPORT int dense_download(Store *s, size_t offset, size_t len, float *dst) {
          cudaStreamSynchronize(s->stream) == cudaSuccess;
 }
 
+#include "recurrent.cuh"
+
 // Fixed layout: down, up, then optional attention projections.
 // Output packs the mixed vector, four injection scales, then projections.
-EXPORT int dense_mixer_v2(Store *s, const Matrix *w, int n, size_t params,
+EXPORT int dense_mixer_v3(Store *s, const Matrix *w, int n, size_t params,
                           int count, const float *h, float *out, size_t attn,
-                          int start) {
+                          int start, int slots, int current, int save) {
   if (!s || !w || !h || !out || count < 1 || count > 4 || n < 2 || n > 6 ||
       params % 4 || params > s->size ||
       5 * 8192 * sizeof(float) > s->size - params || w[0].cols != 8192 ||
@@ -383,7 +385,15 @@ EXPORT int dense_mixer_v2(Store *s, const Matrix *w, int n, size_t params,
        w[2].rows != 8192 || w[3].rows != 512 || w[4].rows != 512 ||
        w[5].cols != 4096 || w[5].rows != 2048 || !valid(s, w[5])))
     return 0;
-  if (full)
+  if (slots &&
+      (slots < 1 || slots > 4 || current < 0 || current >= slots ||
+       (save && count > slots) || start < 0 || n != 5 || attn % 4 ||
+       attn > s->size ||
+       (rec_params + slots * slot_size) * sizeof(float) > s->size - attn ||
+       w[2].rows != 8192 || w[3].rows != 4096 || w[4].rows != 2048 ||
+       w[4].cols != 4096 || !valid(s, w[4])))
+    return 0;
+  if (full || slots)
     --n;
   int width = 2052;
   for (int i = 0; i < n; ++i) {
@@ -420,6 +430,23 @@ EXPORT int dense_mixer_v2(Store *s, const Matrix *w, int n, size_t params,
   for (int i = 2; ok && i < n; ++i) {
     ok = launch(s, w[i], count, tmp);
     tmp += count * w[i].rows;
+  }
+  if (ok && slots) {
+    float *qkv = d->y + count * 2052;
+    float *p = reinterpret_cast<float *>(s->pool + attn);
+    Window window{p + rec_params, current, slots, save};
+    if (!start &&
+        cudaMemsetAsync(window.base + current * slot_size, 0,
+                        slot_size * sizeof(float), s->stream) != cudaSuccess)
+      return 0;
+    coefficients<<<64 * count, 128, 0, s->stream>>>(d->x, p + taps, tmp);
+    convolve<<<32, 256, 0, s->stream>>>(qkv, p, window, count);
+    rec_norm<false><<<32 * count, 128, 0, s->stream>>>(qkv, nullptr, nullptr);
+    delta_update<<<512, 32, 0, s->stream>>>(window, qkv, tmp, d->x, count);
+    rec_norm<true><<<32 * count, 128, 0, s->stream>>>(d->x, qkv + count * 8192,
+                                                      p + rec_params - 128);
+    ok = cudaGetLastError() == cudaSuccess && launch(s, w[4], count, qkv);
+    width = 4100;
   }
   if (ok && full) {
     float *qkv = d->y + count * 2052;

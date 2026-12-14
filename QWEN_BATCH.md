@@ -159,7 +159,7 @@ Run `set EMBER_TEST_DENSE=1` and `python -m unittest test_dense_gpu` in Command 
 
 Rebuild the dense library with `build_dense.cmd` before running `--gpu-dense`. The packed Qwen4 decoder can load 512 × 2048 BF16 key and value projections directly into its CUDA store. Each weight is widened to FP32 during the dot product. Other BF16 tensors retain their original handling.
 
-For a full-attention layer with all projections resident, the mixer normalizes queries and keys, applies rotary embeddings, appends keys and values, evaluates causal attention, applies the gate and projects the result back to the residual width in one call. Each token sees only its own position and earlier positions. The CPU still updates residuals and handles the recurrent layers. The separate prediction layer retains its own cache.
+For a full-attention layer with all projections resident, the mixer normalizes queries and keys, applies rotary embeddings, appends keys and values, evaluates causal attention, applies the gate and projects the result back to the residual width in one call. Each token sees only its own position and earlier positions. The CPU still updates residuals. The separate prediction layer retains its own cache.
 
 The dense budget covers both the packed weights and the new cache. Each eligible layer reserves 8 MiB for 2,048 FP32 key and value rows and 2 KiB for normalization weights. The ten layers on Heretic also use 40 MiB for BF16 key and value weights. If the store cannot fit a complete cache, attention runs on the host using any projections that fit on the GPU. A tighter budget can leave fewer dense weights resident elsewhere.
 
@@ -176,3 +176,23 @@ Each build ran in a fresh process on the Ryzen 7 7840HS and RTX 4060 Laptop, usi
 | Story | 7.848 | 8.604 | 2.381 / 18.569 | 2.107 / 16.872 | 43 / 83 |
 
 Median local decode increased from 8.602 to 9.500 tokens/s (+10.4%). All three SHA-256 hashes of the generated token IDs matched. The new build ran first. Clock speeds, temperature and OS page cache were uncontrolled. This single pass excludes HTTP and cannot establish parity with [PolyStrata streaming results](COMPARISON.md).
+
+## GPU recurrent state
+
+Rebuild with `build_dense.cmd` for the new `dense_mixer_v3` interface. Keep `recurrent.cuh` beside `dense.cu`. With `--gpu-dense`, eligible Qwen4 layers now compute the four-tap convolution, query/key normalization, decay and delta update, gated normalization and output projection on the same CUDA stream. The state stays in FP32 between steps. The host still handles routing and residual updates.
+
+Each layer needs about 0.63 MiB of parameters plus 2.125 MiB for each retained state. With `--mtp 1`, 30 layers use about 146 MiB in addition to their projections. A layer that cannot fit falls back to CPU recurrence. More state can displace other weights under a fixed budget. Check `cuda_recurrent_layers` and `cuda_attention_layers` in `bench_decode.py` to see actual placement.
+
+During MTP verification each possible accepted prefix has its own slot. Committing a prefix selects the corresponding slot without copying the state. Ordinary prompt batches only store the final state. Prefix reuse and lookup drafting still copy snapshots through host memory. The CUDA test checks CPU agreement, all four commit lengths, wraparound, reset, prefix replay and budget fallback.
+
+### Recurrent benchmark
+
+The same RTX 4060 Laptop, Heretic model, prompts and command as the attention test ran first on `841cd74` and then with all 30 recurrent layers on CUDA. Each build ran in a fresh process with the same 2,048 MiB dense and 4,096 MiB expert budgets.
+
+| Prompt | Previous tok/s | GPU recurrence tok/s | Previous first / total s | GPU first / total s | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|
+| B-tree | 9.210 | 10.628 | 6.105 / 19.899 | 5.757 / 17.707 | 55 / 71 |
+| Linked lists | 10.430 | 11.583 | 1.886 / 14.067 | 1.852 / 12.816 | 61 / 66 |
+| Story | 8.403 | 9.948 | 2.227 / 17.348 | 1.906 / 14.672 | 43 / 83 |
+
+Median decode rose 15.4% from 9.210 to 10.628 tokens/s. Including prompt processing, median throughput rose from 7.38 to 8.72 tokens/s. All three 128-token sequences matched by SHA-256 and draft counts were unchanged. Different reduction orders can affect other prompts. This single pass excludes HTTP and model loading. Run order, thermals and page cache can affect results. A new matched streaming test is still needed for [PolyStrata](COMPARISON.md).

@@ -192,3 +192,103 @@ class TestDenseGPU(unittest.TestCase):
             np.testing.assert_array_equal(part, w.batch(mixed))
         self.assertIsNone(store.place_bf16(np.empty((512, 4096), dtype="u1")))
         self.assertLessEqual(store.used, store.size)
+
+    @unittest.skipUnless(os.getenv("EMBER_TEST_DENSE") == "1", "Requires CUDA")
+    def test_device_recurrence(self):
+        from dense_gpu import Mixer
+        from qwen import Decoder
+
+        rng = np.random.default_rng(339)
+        store = DenseStore(64)
+        self.addCleanup(store.close)
+
+        def put(rows, cols):
+            t = matrix(rng, "Q8_0", 34)
+            a = rng.integers(0, 256, (rows, cols // 32, 34), dtype="u1")
+            a[:, :, :2] = [0, 10]
+            t.data = a.reshape(rows, -1)
+            return store.place(PackedMatrix(t))
+
+        def rand(*shape):
+            return rng.standard_normal(shape, dtype="f4")
+
+        down, up = put(256, 8192), put(8192, 256)
+        q, g, out = put(8192, 2048), put(4096, 2048), put(2048, 4096)
+        mixer = Mixer.place(store, np.ones(8192, "f4"), down, up, rand(4, 8192), (q, g))
+        params = (
+            out,
+            rand(8192, 4),
+            rand(32, 2048) / 50,
+            rand(32, 2048) / 50,
+            rand(32),
+            -abs(rand(32)),
+            rand(128),
+        )
+        budget = store.size
+        store.size = store.used
+        self.assertFalse(mixer.enable_recurrent(*params, 3))
+        store.size = budget
+        self.assertTrue(mixer.enable_recurrent(*params, 3))
+        ref = Decoder.__new__(Decoder)
+        ref.reset()
+        ref.store = None
+        ref.compact = True
+        weights = dict(
+            zip(
+                (
+                    "ssm_out",
+                    "ssm_conv1d",
+                    "ssm_beta",
+                    "ssm_alpha",
+                    "ssm_dt",
+                    "ssm_a",
+                    "ssm_norm",
+                ),
+                params,
+                strict=True,
+            )
+        )
+        weights.update(attn_qkv=q, attn_gate=g)
+        ref.weight = lambda name: weights[name.split(".")[2]]
+        model = Decoder.__new__(Decoder)
+        model.device_recurrent = {0: mixer}
+        model.reset()
+
+        def run(h, keep=None):
+            n = len(h)
+            pos = len(model.history)
+            model.history.extend(range(n))
+            if keep:
+                model.prepare_verification(n - 1)
+                model.last_streams = h
+                for c in model.checkpoints:
+                    c["ple"] = model.ple.copy()
+            x, _, (y,) = mixer(h, pos, len(model.checkpoints))
+            if keep:
+                model.commit(keep)
+            expected = ref.recurrent(x[:keep], 0)
+            self.assertLess(
+                np.linalg.norm(y[:keep] - expected) / np.linalg.norm(expected), 2e-5
+            )
+            conv, state = mixer.save_state()
+            np.testing.assert_array_equal(conv, ref.conv[0])
+            np.testing.assert_allclose(state, ref.state[0], atol=2e-5, rtol=2e-5)
+            return y
+
+        run(rand(4, 4, 2048))
+        prefix = model.snapshot()
+        for keep in (2, 4, 1, 3):
+            run(rand(4, 4, 2048), keep)
+        continuation = rand(2, 4, 2048)
+        run(continuation, 1)
+
+        def replay():
+            model.restore(prefix)
+            ref.restore(prefix)
+            return run(continuation)
+
+        expected = replay()
+        model.reset()
+        ref.reset()
+        run(rand(1, 4, 2048))
+        np.testing.assert_array_equal(replay(), expected)

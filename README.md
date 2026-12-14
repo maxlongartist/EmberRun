@@ -8,7 +8,7 @@
 
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
-**Qwen4 performance** — In an earlier [streaming comparison on an RTX 4060 Laptop](COMPARISON.md), EmberRun delivered 7.00 tokens/s including prompt processing versus PolyStrata’s 19.23 and 36.19 across two runs. [GPU attention](QWEN_BATCH.md#gpu-attention-and-bf16-keys-and-values) reached 9.50 tokens/s median decode in a separate local test that excludes prompt processing. Qwen4 remains experimental. The CPU path is the default. [CUDA mixers and expert caching](QWEN_BATCH.md#cuda-hyper-connection-mixers) and [embedded prediction](QWEN.md#embedded-multi-token-prediction) are optional. Rebuild iq.c and both CUDA DLLs after upgrading.
+**Qwen4 performance** — In an earlier [streaming comparison on an RTX 4060 Laptop](COMPARISON.md), EmberRun delivered 7.00 tokens/s including prompt processing versus PolyStrata’s 19.23 and 36.19 across two runs. [GPU recurrence](QWEN_BATCH.md#recurrent-benchmark) reached 10.63 tokens/s median decode and 8.72 including prompt processing in a separate local test without HTTP. Qwen4 remains experimental. The CPU path is the default. [CUDA mixers and expert caching](QWEN_BATCH.md#cuda-hyper-connection-mixers) and [embedded prediction](QWEN.md#embedded-multi-token-prediction) are optional. Rebuild iq.c and both CUDA DLLs after upgrading.
 
 ## SmolLM2 checkpoint support
 

@@ -26,6 +26,8 @@ def measure(engine, prompt, tokens):
         "overall_tps": round(len(out) / elapsed, 3),
         "accepted": engine.accepted,
         "proposed": engine.proposed,
+        "cuda_attention_layers": len(engine.model.device_attention),
+        "cuda_recurrent_layers": len(engine.model.device_recurrent),
         "cumulative_cache": engine.cache_stats(),
     }
 

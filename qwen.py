@@ -142,11 +142,15 @@ class Decoder:
         self.dense = {}
         self.mixers = {}
         self.device_attention = {}
+        self.device_recurrent = {}
+        self.mtp_width = 0
         self.reset()
 
     def reset(self):
         for mixer in getattr(self, "device_attention", {}).values():
             mixer.valid = 0
+        for mixer in getattr(self, "device_recurrent", {}).values():
+            mixer.current = mixer.valid = 0
         self.history = []
         self.last_streams = None
         self.checkpoints = []
@@ -162,11 +166,15 @@ class Decoder:
         keys = {i: a[:, :, :size].copy() for i, a in self.kv.items()}
         for i, mixer in getattr(self, "device_attention", {}).items():
             keys[i] = mixer.snapshot(size)
+        conv, state = deepcopy(self.conv), deepcopy(self.state)
+        if size:
+            for i, mixer in getattr(self, "device_recurrent", {}).items():
+                conv[i], state[i] = mixer.save_state()
         return (
             self.history.copy(),
             self.ple.copy(),
-            deepcopy(self.conv),
-            deepcopy(self.state),
+            conv,
+            state,
             keys,
         )
 
@@ -177,6 +185,12 @@ class Decoder:
                 mixer.restore(self.kv.pop(i))
             else:
                 mixer.valid = 0
+
+        for i, mixer in getattr(self, "device_recurrent", {}).items():
+            if self.history:
+                mixer.load_state(self.conv.pop(i), self.state.pop(i), len(self.history))
+            else:
+                mixer.current = mixer.valid = 0
 
     def weight(self, name):
         if name not in self.dense:
@@ -270,8 +284,31 @@ class Decoder:
                 )
                 if self.mixers[key] and self.mixers[key].cache is not None:
                     self.device_attention[i] = self.mixers[key]
+                mixer = self.mixers[key]
+                if (
+                    mixer
+                    and len(names) == 2
+                    and mixer.enable_recurrent(
+                        *(
+                            self.weight(prefix + "ssm_" + name)
+                            for name in (
+                                "out.weight",
+                                "conv1d.weight",
+                                "beta.weight",
+                                "alpha.weight",
+                                "dt.bias",
+                                "a",
+                                "norm.weight",
+                            )
+                        ),
+                        self.mtp_width,
+                    )
+                ):
+                    self.device_recurrent[i] = mixer
             if self.mixers[key]:
-                return self.mixers[key](h, len(self.history) - len(h))
+                return self.mixers[key](
+                    h, len(self.history) - len(h), len(self.checkpoints)
+                )
         return (*self.mix(h, p), None)
 
     def recurrent(self, x, i, projected=None):
@@ -366,6 +403,9 @@ class Decoder:
         # rows past the commit point are never visible to a future query.
         if not 1 <= keep <= len(self.checkpoints) + 1:
             raise ValueError("Invalid verification prefix")
+        if self.checkpoints:
+            for mixer in getattr(self, "device_recurrent", {}).values():
+                mixer.commit(keep)
         if keep <= len(self.checkpoints):
             saved = self.checkpoints[keep - 1]
             self.conv, saved["conv"] = saved["conv"], self.conv
@@ -397,7 +437,7 @@ class Decoder:
                     [self.remember_lookup(row, start + j, j) for j, row in enumerate(h)]
                 )
             x, inject, projected = self.layer_mix(h, i, True)
-            if i in self.device_attention:
+            if i in self.device_attention or i in self.device_recurrent:
                 y = projected[0]
             elif i % 4 == 3:
                 y = self.attention(x, i, projected=projected)
@@ -492,6 +532,7 @@ class Runtime:
         self.draft = mtp or draft
         self.tok = tokenizer(vocab)
         self.model = Decoder(trunk, table, mib, compact)
+        self.model.mtp_width = mtp
         if mtp:
             from mtp import Predictor
 

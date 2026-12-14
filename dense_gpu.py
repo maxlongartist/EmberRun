@@ -35,7 +35,7 @@ class DenseStore:
             [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
         lib.dense_group.restype = ct.c_int
-        lib.dense_mixer_v2.argtypes = [
+        lib.dense_mixer_v3.argtypes = [
             ct.c_void_p,
             ct.POINTER(_Matrix),
             ct.c_int,
@@ -45,10 +45,13 @@ class DenseStore:
             ct.c_void_p,
             ct.c_size_t,
             ct.c_int,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int,
         ]
         lib.dense_download.argtypes = lib.dense_upload.argtypes
         lib.dense_download.restype = ct.c_int
-        lib.dense_mixer_v2.restype = ct.c_int
+        lib.dense_mixer_v3.restype = ct.c_int
         self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
@@ -204,6 +207,7 @@ class Mixer:
 
     def __init__(self, store, start, weights, cache):
         self.cache = cache
+        self.rec = self.slots = self.current = 0
         self.valid = 0
         self.store = store
         self.start = start
@@ -239,7 +243,82 @@ class Mixer:
             raise RuntimeError("Could not restore attention cache")
         self.valid = len(rows)
 
-    def __call__(self, h, position=0):
+    slot_size = 4 * 8192 + 32 * 128 * 128
+
+    def enable_recurrent(self, output, conv, beta, alpha, dt, a, norm, width):
+        store = self.store
+        if (
+            self.widths != [8192, 4096]
+            or not isinstance(output, DeviceMatrix)
+            or output.store is not store
+        ):
+            return False
+        arrays = (conv, beta, alpha, dt, a, norm)
+        if width not in range(4) or [x.shape for x in arrays] != [
+            (8192, 4),
+            (32, 2048),
+            (32, 2048),
+            (32,),
+            (32,),
+            (128,),
+        ]:
+            raise ValueError("Invalid recurrent parameters")
+        params = np.concatenate([x.ravel() for x in arrays], dtype="f4")
+        start = (store.used + 3) & ~3
+        end = start + params.nbytes + 4 * (width + 1) * self.slot_size
+        if end > store.size:
+            return False
+        if not store.handle or not store.lib.dense_upload(
+            store.handle, start, params.nbytes, params.ctypes.data
+        ):
+            raise RuntimeError("Recurrent parameter upload failed")
+        self.desc = (_Matrix * 5)(
+            *self.desc, _Matrix(output.offset, output.kind, output.rows, output.cols)
+        )
+        self.widths = [2048]
+        self.slots = width + 1
+        self.rec = start
+        self.states = start + params.nbytes
+        store.used = end
+        return True
+
+    def save_state(self):
+        if not self.slots or not self.valid or not self.store.handle:
+            raise ValueError("Missing recurrent state")
+        data = np.empty(self.slot_size, "f4")
+        if not self.store.lib.dense_download(
+            self.store.handle,
+            self.states + self.current * data.nbytes,
+            data.nbytes,
+            data.ctypes.data,
+        ):
+            raise RuntimeError("Recurrent snapshot failed")
+        return data[:32768].reshape(4, 8192), data[32768:].reshape(32, 128, 128)
+
+    def load_state(self, conv, state, size):
+        if (
+            not self.slots
+            or not self.store.handle
+            or conv.shape != (4, 8192)
+            or state.shape != (32, 128, 128)
+            or size < 1
+        ):
+            raise ValueError("Invalid recurrent snapshot")
+        data = np.concatenate((conv.ravel(), state.ravel()), dtype="f4")
+        if not self.store.lib.dense_upload(
+            self.store.handle, self.states, data.nbytes, data.ctypes.data
+        ):
+            raise RuntimeError("Recurrent restore failed")
+        self.current = 0
+        self.valid = size
+
+    def commit(self, keep):
+        if not 1 <= keep <= self.slots:
+            raise ValueError("Invalid recurrent prefix")
+        self.current = (self.current + keep - 1) % self.slots
+        self.valid += keep
+
+    def __call__(self, h, position=0, checkpoints=0):
         if (
             not self.store.handle
             or h.ndim != 3
@@ -253,8 +332,13 @@ class Mixer:
             not 0 <= position <= self.valid or position + n > 2048
         ):
             raise ValueError("Invalid attention position")
+        if self.slots and (
+            position != self.valid
+            or (checkpoints and (checkpoints != n - 1 or n > self.slots))
+        ):
+            raise ValueError("Invalid recurrent window")
         out = np.empty(n * (2052 + sum(self.widths)), dtype=np.float32)
-        if not self.store.lib.dense_mixer_v2(
+        if not self.store.lib.dense_mixer_v3(
             self.store.handle,
             self.desc,
             len(self.desc),
@@ -262,11 +346,14 @@ class Mixer:
             n,
             h.ctypes.data,
             out.ctypes.data,
-            self.cache or 0,
+            self.cache or self.rec,
             position,
+            self.slots,
+            self.current,
+            int(bool(checkpoints)),
         ):
             raise RuntimeError("CUDA mixer failed")
-        if self.cache is not None:
+        if self.cache is not None or (self.slots and not checkpoints):
             self.valid = position + n
         x = out[: n * 2048].reshape(n, 2048)
         inject = out[n * 2048 : n * 2052].reshape(n, 4, 1)
