@@ -58,7 +58,7 @@ class Qwen(unittest.TestCase):
     def test_api(self):
         with LocalServer(("127.0.0.1", 0), Chat) as server:
             server.engine = Stub()
-            server.draft = 3
+            server.draft = server.mtp = 3
             server.engine.accepted = 1
             server.engine.proposed = 3
             server.budget = 0
@@ -100,6 +100,7 @@ class Qwen(unittest.TestCase):
             stats = request("/stats")[1]
             self.assertNotIn("Paris", json.dumps(stats))
             self.assertTrue(stats["completion"])
+            self.assertEqual(stats["mtp"], 3)
             self.assertEqual(stats["history"][-1]["accepted"], 1)
             self.assertEqual(stats["history"][-1]["proposed"], 3)
             self.assertEqual(stats["totals"]["requests"], 2)

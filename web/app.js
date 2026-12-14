@@ -108,9 +108,10 @@ function render(s) {
   }
   el("draft").hidden = !s.completion || !s.draft;
   if (s.completion && s.draft) {
+    const method = s.mtp ? "MTP ×" + s.mtp : "Prompt lookup";
     put("draft", latest?.proposed
-      ? "Last request · " + latest.accepted + " of " + latest.proposed + " draft tokens accepted"
-      : "Prompt lookup on · No draft tokens proposed");
+      ? method + " · Last request · " + latest.accepted + " of " + latest.proposed + " draft tokens accepted"
+      : method + " on · No draft tokens proposed");
   }
   const selected = el("model").value;
   el("model").replaceChildren(

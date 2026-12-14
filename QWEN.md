@@ -5,7 +5,7 @@ EmberRun can finish a sentence on CPU with the SC117 35B-A3B IQ3_XXS checkpoint.
 ## What you need
 
 - A trusted, prepared `qwen4exp` trunk GGUF with 40 layers, 256 routed experts per layer and eight active experts. The tested layout uses the Strata trunk and the matching original second GGUF shard containing `per_layer_token_embd.weight`.
-- Alternatively, pass the original merged first shard and matching second shard. Tested on Heretic IQ3_XXS with BF16 PLE. EmberRun views the fused projection rows in place, skips the extra MTP layer and handles IQ1_S directly. This layout follows the [Strata GGUF split conventions](https://github.com/Niko1221/Strata).
+- Alternatively, pass the original merged first shard and matching second shard. Tested on Heretic IQ3_XXS with BF16 PLE. EmberRun views the fused projection rows in place, uses the extra MTP layer only when requested and handles IQ1_S directly. This layout follows the [Strata GGUF split conventions](https://github.com/Niko1221/Strata).
 - The matching tokenizer directory containing `vocab.json` and `merges.txt`. EmberRun uses byte-level BPE with a vocabulary sanity check. Only the fixed thinking-off template has been exercised. Tokenization can differ from the original tokenizer, particularly on multilingual input.
 - Substantial free host memory. The packed default keeps most dense weights in mapped GGUF pages. Allow room for those pages, recurrent state and temporary buffers. A zero expert cache still uses the OS page cache. The SmolLM2 resident budget does not apply.
 
@@ -47,6 +47,33 @@ The decoder combines per-layer embeddings, hyper-connections, recurrent delta la
 Use `--message "What is the capital of Japan?"` instead of `--prompt` or send one user message to `/v1/chat/completions`. See [request examples and PolyStrata comparison](COMPARISON.md). The merged layout advertises `qwen4-merged-iq3`. The prepared trunk advertises `qwen4-sc117-iq3`. The browser mode selector offers text completion and single-turn chat.
 
 The first chat saves a snapshot of only the constant system and user-role prefix, before reading any user text. Later calls restore a private copy. This adds approximately 65 MiB of state per running chat server. Raw completions do not need this cache.
+
+## Embedded multi-token prediction
+
+The original two-shard Heretic checkpoint includes a Q4_K prediction block at layer 40. Set `--mtp 1`, `--mtp 2` or `--mtp 3` on qwen.py, server.py or bench_decode.py to enable it. The default is off. Use packed mode and omit `--draft`. Trunks lacking the embedded layer can still use prompt lookup with `--draft`.
+
+```bat
+python bench_decode.py first.gguf second.gguf tokenizer_dir --tokens 128 --gpu-dense 2048 --gpu-cache 4096 --mtp 1
+python server.py --qwen first.gguf second.gguf tokenizer_dir --threads 4 --gpu-dense 2048 --gpu-cache 4096 --mtp 1
+```
+
+The predictor combines the next token embedding with each of the four target residual streams. It uses its own attention cache, shared expert and eight routed Q4_K experts. The output projection is shared with the target model. The target checks the entire proposed window. Only the verified prefix and the target's correction or bonus token are emitted. Draft counters count all proposals, including the unused suffix after a mismatch.
+
+The decoder saves convolution history, per-layer embedding history and recurrent state at possible rejection points. The buffers are reused within the request and released on reset. Allow about 64 MiB of extra host memory per draft position plus attention storage. Prediction weights use the remaining dense budget and fall back to host products. Each request recomputes the first user-dependent prediction pair outside the cached system prefix.
+
+### Laptop measurements
+
+On the RTX 4060 Laptop with the Ryzen 7 7840HS, each test used four workers, 2,048 MiB of dense storage and a 4,096 MiB expert cache. The [previous greedy baseline](QWEN_BATCH.md#asynchronous-expert-results) and the new one-token predictor each generated 128 tokens per prompt. All three pairs matched on the full SHA-256 of the generated token IDs.
+
+| Prompt | Greedy tok/s | MTP 1 tok/s | Accepted / proposed | MTP first / total seconds |
+|---|---:|---:|---:|---:|
+| B-tree | 6.548 | 7.418 | 55 / 71 | 7.047 / 24.172 |
+| Linked lists | 6.663 | 8.596 | 61 / 66 | 2.666 / 17.449 |
+| Story | 6.879 | 6.748 | 43 / 83 | 2.642 / 21.469 |
+
+Median decode was 7.418 tokens/s with MTP versus 6.663 in the earlier run. Generation slowed slightly on the story. A separate three-token run on the B-tree prompt accepted 78 of 146 proposals, matched the greedy hash and reached 6.666 tokens/s. Wider windows can waste verification work on discarded tokens. These were separate runs on the same laptop with uncontrolled clocks and page cache. Compare against the default on your workload before enabling MTP. Matching these prompts does not establish general equivalence because batched floating-point operations can round differently.
+
+The [Strata prediction chain](https://github.com/Niko1221/Strata/blob/53f58154dc32c889d34be7ccd2a0985fc4fa97c7/engine/src/q4lite/q4_mtp.hpp) and [PolyStrata's GGUF implementation](https://github.com/simplexai-labs/PolyStrata/blob/main/engine/src/poly/qwen4.cu) informed this implementation. EmberRun follows the merged checkpoint's per-stream normalization and concatenated embedding and hidden-state projection.
 
 ## Prompt batching and expert offload
 

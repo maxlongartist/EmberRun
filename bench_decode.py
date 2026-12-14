@@ -24,6 +24,8 @@ def measure(engine, prompt, tokens):
         "decode_tps": round(speed, 3),
         "total_s": round(elapsed, 3),
         "overall_tps": round(len(out) / elapsed, 3),
+        "accepted": engine.accepted,
+        "proposed": engine.proposed,
         "cumulative_cache": engine.cache_stats(),
     }
 
@@ -33,6 +35,7 @@ if __name__ == "__main__":
     parser.add_argument("trunk")
     parser.add_argument("table")
     parser.add_argument("tokenizer")
+    parser.add_argument("--mtp", type=int, choices=range(4), default=0)
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--gpu-dense", type=int, default=0)
@@ -48,6 +51,7 @@ if __name__ == "__main__":
         threads=args.threads,
         gpu_dense=args.gpu_dense,
         gpu_cache=args.gpu_cache,
+        mtp=args.mtp,
     )
     try:
         for i, prompt in enumerate(PROMPTS, 1):

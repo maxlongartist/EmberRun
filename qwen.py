@@ -14,8 +14,8 @@ import gguf
 import numpy as np
 from tokenizers import Tokenizer
 
-from moe import Experts, sigmoid
 from dense_gpu import group
+from moe import Experts, sigmoid
 from packed import DENSE_TYPES, PackedMatrix, project, recurrent_product
 
 MAX_POSITIONS = 2048
@@ -72,9 +72,9 @@ def append_kv(layers, layer, pos, key, value):
     return cache[:, :, : pos + 1]
 
 
-def expose_projections(tensors, layers):
+def expose_projections(tensors, layers, start=0):
     """Make row views for merged qwen4exp projections without repacking files."""
-    for i in range(layers):
+    for i in range(start, layers):
         prefix = f"blk.{i}."
         for left, right, n, m in (
             ("attn_qkv", "gate", 8192, 4096),
@@ -144,6 +144,9 @@ class Decoder:
 
     def reset(self):
         self.history = []
+        self.last_streams = None
+        self.checkpoints = []
+        self.spare = []
         self.ple = np.zeros((10, 8192), "f4")
         self.conv = {}
         self.state = {}
@@ -200,7 +203,7 @@ class Decoder:
             logits = fused[0]
         mask = sigmoid(logits).reshape(z.shape)
         x = (mask * z).mean(axis=1)
-        if p == "output_hc_":
+        if p in ("output_hc_", "blk.40.nextn.hc_head_"):
             return x, None
         return x, 2 * sigmoid(project(w("inject"), flat) / 4)[:, :, None]
 
@@ -243,18 +246,26 @@ class Decoder:
             y = delta(
                 self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
             )
+            if len(results) < len(self.checkpoints):
+                checkpoint = self.checkpoints[len(results)]
+                if i not in checkpoint["state"]:
+                    checkpoint["conv"][i] = np.empty_like(conv)
+                    checkpoint["state"][i] = np.empty_like(self.state[i])
+                np.copyto(checkpoint["conv"][i], conv)
+                np.copyto(checkpoint["state"][i], self.state[i])
             results.append((rms(y) * w("ssm_norm.weight")).ravel())
         gate = sigmoid(both[1] if both else project(pair[1], x))
         return project(w("ssm_out.weight"), np.stack(results) * gate)
 
-    def attention(self, x, i):
+    def attention(self, x, i, start=None):
         w = lambda k: self.weight(f"blk.{i}.attn_{k}.weight")
         weights = w("q"), w("k"), w("v")
         grouped = group(weights, x) if self.store else None
         queries, keys, values = grouped or [project(t, x) for t in weights]
         results = []
         for pos, (query, key, value) in enumerate(
-            zip(queries, keys, values, strict=True), len(self.history) - len(x)
+            zip(queries, keys, values, strict=True),
+            len(self.history) - len(x) if start is None else start,
         ):
             q, g = np.split(query.reshape(16, 512), 2, axis=1)
             q = rotary(rms(q) * w("q_norm"), pos)
@@ -265,6 +276,31 @@ class Decoder:
             prob /= prob.sum(axis=-1, keepdims=True)
             results.append(((prob @ past_v).reshape(16, 256) * sigmoid(g)).ravel())
         return project(w("output"), np.stack(results))
+
+    def remember_lookup(self, row, pos, index):
+        result = self.lookup(row, pos)
+        if index < len(self.checkpoints):
+            self.checkpoints[index]["ple"] = self.ple.copy()
+        return result
+
+    def prepare_verification(self, width):
+        while len(self.spare) < width:
+            self.spare.append({"conv": {}, "state": {}})
+        self.checkpoints = self.spare[:width]
+
+    def commit(self, keep):
+        # The next attention writes at the new history length, so stale KV
+        # rows past the commit point are never visible to a future query.
+        if not 1 <= keep <= len(self.checkpoints) + 1:
+            raise ValueError("Invalid verification prefix")
+        if keep <= len(self.checkpoints):
+            saved = self.checkpoints[keep - 1]
+            self.conv, saved["conv"] = saved["conv"], self.conv
+            self.state, saved["state"] = saved["state"], self.state
+            self.ple = saved.pop("ple")
+            del self.history[-(len(self.checkpoints) + 1 - keep) :]
+            self.last_streams = self.last_streams[:keep]
+        self.checkpoints = []
 
     def step(self, token, pool, predict=True):
         return self.chunk([token], pool, predict)
@@ -285,7 +321,7 @@ class Decoder:
         for i in range(self.moe.layers):
             if i == 1:
                 h = np.stack(
-                    [self.lookup(row, pos) for pos, row in enumerate(h, start)]
+                    [self.remember_lookup(row, start + j, j) for j, row in enumerate(h)]
                 )
             x, inject = self.mix(h, f"blk.{i}.hc_attn_")
             y = self.attention(x, i) if i % 4 == 3 else self.recurrent(x, i)
@@ -295,6 +331,7 @@ class Decoder:
             h += inject * y[:, None, :]
             if not np.isfinite(h).all():
                 raise FloatingPointError(i)
+        self.last_streams = h
         if predict:
             z, _ = self.mix(h if verify else h[-1:], "output_hc_")
             head = self.weight("output.weight")
@@ -355,6 +392,7 @@ class Runtime:
         gpu_cache=0,
         gpu_dense=0,
         draft=0,
+        mtp=0,
     ):
         from packed import delta_native, dense_native, native
 
@@ -371,9 +409,16 @@ class Runtime:
         self.batch = batch
         if draft not in (0, 1, 2, 3):
             raise ValueError("Expected 0–3 draft tokens")
-        self.draft = draft
+        if mtp not in (0, 1, 2, 3) or (mtp and (draft or not compact)):
+            raise ValueError("Use MTP width 1–3 in packed mode without lookup")
+        self.draft = mtp or draft
         self.tok = tokenizer(vocab)
         self.model = Decoder(trunk, table, mib, compact)
+        if mtp:
+            from mtp import Predictor
+
+            self.predictor = Predictor(self.model)
+            expose_projections(self.model.t, 41, start=40)
         self.model_id = (
             "qwen4-merged-iq3"
             if "blk.0.attn_qkv_gate.weight" in self.model.t
@@ -457,9 +502,26 @@ class Runtime:
 
     batch = 1
     draft = 0
+    predictor = None
 
     def advance(self, last, remaining):
         model = self.model
+        if self.predictor and remaining > 1:
+            draft = self.predictor.propose(
+                last, min(self.draft, remaining - 1), self.stops
+            )
+            self.proposed += len(draft)
+            model.prepare_verification(len(draft))
+            predictions = model.chunk([last, *draft], self.pool, verify=True)
+            keep = 1
+            for proposal, actual in zip(draft, predictions):
+                if proposal == actual:
+                    self.accepted += 1
+                if proposal != actual or actual in self.stops:
+                    break
+                keep += 1
+            model.commit(keep)
+            return predictions[:keep]
         draft = (
             lookup_draft(model.history + [last], min(self.draft, remaining - 1))
             if self.draft
@@ -494,6 +556,15 @@ class Runtime:
                 token = self.model.step(part[0], self.pool, last)
             else:
                 token = self.model.chunk(part, self.pool, last)
+            if self.predictor:
+                following = ids[start + 1 : start + len(part) + 1]
+                self.predictor.prime(
+                    self.model.last_streams[: len(following)],
+                    following,
+                    len(self.model.history) - len(part),
+                )
+                if last:
+                    self.model.last_streams = self.model.last_streams[-1:]
             if on_progress:
                 on_progress(len(self.model.history))
         return token
@@ -513,10 +584,14 @@ class Runtime:
             if prefix and len(ids) > len(prefix) and ids[: len(prefix)] == prefix:
                 if self.prefix_state is None:
                     self.prefill(prefix, False, on_progress)
+                    if self.predictor:
+                        self.prefix_residual = model.last_streams[-1:].copy()
                     self.prefix_state = model.snapshot()
                 else:
                     model.restore(self.prefix_state)
                 ids = ids[len(prefix) :]
+                if self.predictor:
+                    self.predictor.prime(self.prefix_residual, ids[:1], len(prefix) - 1)
             token = self.prefill(ids, True, on_progress)
             first = time.perf_counter()
             out = [token]
@@ -564,6 +639,7 @@ if __name__ == "__main__":
     )
     p.add_argument("--batch", type=int, choices=range(1, 5), default=4)
     p.add_argument("--gpu-experts", action="store_true")
+    p.add_argument("--mtp", type=int, choices=range(4), default=0)
     p.add_argument("--draft", type=int, choices=range(4), default=0)
     p.add_argument(
         "--gpu-cache",
@@ -593,6 +669,7 @@ if __name__ == "__main__":
         args.gpu_cache,
         args.gpu_dense,
         args.draft,
+        args.mtp,
     )
     print("Loaded", flush=True)
     try:
@@ -601,7 +678,7 @@ if __name__ == "__main__":
             out, first, rate = engine.generate(ids, args.tokens)
             if engine.model.moe.gpu:
                 print("GPU expert cache", engine.model.moe.gpu.cache.stats())
-            if args.draft:
+            if args.draft or args.mtp:
                 print("Draft accepted", engine.accepted, "proposed", engine.proposed)
             if args.show_ids:
                 print("Prompt tokens", len(ids), "Generated IDs", out)

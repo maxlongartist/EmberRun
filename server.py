@@ -225,6 +225,7 @@ class Chat(BaseHTTPRequestHandler):
                     else None,
                     "batch": self.server.batch,
                     "draft": self.server.draft,
+                    "mtp": self.server.mtp,
                     "budget": self.server.budget,
                     "threads": self.server.threads,
                     "history": list(self.server.history),
@@ -378,6 +379,7 @@ class LocalServer(HTTPServer):
     gpu_dense = 0
     batch = 16
     draft = 0
+    mtp = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -401,6 +403,7 @@ if __name__ == "__main__":
     parser.add_argument("--quant", choices=["q8", "q4"], default="q8")
     parser.add_argument("--gpu-head", action="store_true")
     parser.add_argument("--batch", type=int, choices=range(1, 17), default=None)
+    parser.add_argument("--mtp", type=int, choices=range(4), default=0)
     parser.add_argument("--draft", type=int, choices=range(5), default=0)
     parser.add_argument("--qwen", nargs=3, metavar=("TRUNK", "TABLE", "TOKENIZER_DIR"))
     parser.add_argument("--expert-cache", type=int, default=0)
@@ -409,6 +412,8 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-cache", type=int, default=0)
     parser.add_argument("--gpu-dense", type=int, default=0)
     args = parser.parse_args()
+    if args.mtp and (not args.qwen or args.draft):
+        parser.error("--mtp requires Qwen without --draft")
     if args.gpu_dense and not args.qwen:
         parser.error("--gpu-dense requires --qwen")
     if args.gpu_cache:
@@ -441,7 +446,8 @@ if __name__ == "__main__":
             http.gpu_mib = args.gpu_mib
             http.gpu_dense = args.gpu_dense
             http.batch = args.batch
-            http.draft = args.draft
+            http.mtp = args.mtp
+            http.draft = args.mtp or args.draft
             http.engine = Runtime(
                 *args.qwen,
                 args.threads,
@@ -452,6 +458,7 @@ if __name__ == "__main__":
                 gpu_cache=args.gpu_cache,
                 gpu_dense=args.gpu_dense,
                 draft=args.draft,
+                mtp=args.mtp,
             )
             try:
                 print("Qwen4 completion server on", http.server_address, flush=True)
