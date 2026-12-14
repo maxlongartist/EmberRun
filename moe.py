@@ -9,7 +9,7 @@ import gguf
 import numpy as np
 
 from experts import ExpertCache
-from packed import DENSE_TYPES, TYPES, PackedMatrix, product
+from packed import DENSE_TYPES, TYPES, PackedMatrix, product, project
 
 
 def sigmoid(x):
@@ -30,6 +30,8 @@ def gated(mv, x):
 
 
 class Experts:
+    gpu = None
+
     def __init__(self, reader, mib=16, compact=False):
         self.compact = compact
         if reader.fields["general.architecture"].contents() != "qwen4exp":
@@ -50,19 +52,26 @@ class Experts:
         ]
 
     def forward(self, layer, x, pool=None, reference=False):
-        prefix = f"blk.{layer}.ffn_gate_inp"
-        scores = self.t[prefix + ".weight"].data @ x
-        ids, prob = route(scores, self.k)
-        tensors = self.mats(layer, "exps")
-        # The producer owns all LRU mutations. Worker inputs retain their storage.
-        jobs = []
-        for idx in ids:
-            parts = tuple(t.data[idx] for t in tensors)
-            jobs.append(
-                parts if reference else self.cache.get((layer, int(idx)), parts)
-            )
+        y, ids = self.forward_batch(layer, x[None, :], pool, reference)
+        return y[0], ids[0]
 
-        def expert(parts):
+    def forward_batch(self, layer, rows, pool=None, reference=False):
+        """Schedule all routed products together, preserving each token's route order."""
+        prefix = f"blk.{layer}.ffn_gate_inp"
+        router = self.t[prefix + ".weight"].data
+        routes = [route(router @ x, self.k) for x in rows]
+        tensors = self.mats(layer, "exps")
+        jobs = []
+        for x, (ids, _) in zip(rows, routes, strict=True):
+            for idx in ids:
+                parts = tuple(t.data[idx] for t in tensors)
+                if not reference:
+                    parts = self.cache.get((layer, int(idx)), parts)
+                jobs.append((x, parts))
+
+        def expert(job):
+            x, parts = job
+
             def mv(i, v):
                 kind = tensors[i].tensor_type
                 if reference:
@@ -71,17 +80,37 @@ class Experts:
 
             return gated(mv, x)
 
-        outputs = map(expert, jobs) if pool is None else pool.map(expert, jobs)
-        if layer not in self.shared:
-            self.shared[layer] = [
-                PackedMatrix(t)
-                if self.compact and t.tensor_type.name in DENSE_TYPES
-                else gguf.dequantize(t.data, t.tensor_type)
-                for t in self.mats(layer, "shexp")
+        pending = None
+        if self.gpu is not None and not reference:
+            if pool is None:
+                outputs = self.gpu.forward(rows, tensors, jobs)
+            else:
+                pending = pool.submit(self.gpu.forward, rows, tensors, jobs)
+        else:
+            outputs = map(expert, jobs) if pool is None else pool.map(expert, jobs)
+        try:
+            if layer not in self.shared:
+                self.shared[layer] = [
+                    PackedMatrix(t)
+                    if self.compact and t.tensor_type.name in DENSE_TYPES
+                    else gguf.dequantize(t.data, t.tensor_type)
+                    for t in self.mats(layer, "shexp")
+                ]
+            shared = gated(lambda i, v: project(self.shared[layer][i], v), rows)
+            gate = self.t[prefix + "_shexp.weight"].data
+        finally:
+            if pending is not None:
+                outputs = pending.result()
+        if not isinstance(outputs, np.ndarray):
+            outputs = np.stack(list(outputs))
+        values = outputs.reshape(len(rows), self.k, -1)
+        y = np.stack(
+            [
+                prob @ values[i] + sigmoid(gate @ rows[i]) * shared[i]
+                for i, (_, prob) in enumerate(routes)
             ]
-        y = gated(lambda i, v: self.shared[layer][i] @ v, x)
-        gate = self.t[prefix + "_shexp.weight"].data @ x
-        return prob @ np.stack(list(outputs)) + sigmoid(gate) * y, ids
+        )
+        return y, [ids for ids, _ in routes]
 
 
 def benchmark(reader, threads, mib, repeat):

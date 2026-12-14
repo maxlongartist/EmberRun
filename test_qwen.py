@@ -222,3 +222,60 @@ class Qwen(unittest.TestCase):
         self.assertEqual(model.kv[1].shape[2], 2)
         np.testing.assert_array_equal(model.state[1], 1)
         np.testing.assert_array_equal(model.kv[1], 1)
+
+    def test_batch_boundaries(self):
+        from types import SimpleNamespace
+
+        from qwen import Runtime
+
+        calls = []
+
+        def chunk(ids, pool, predict):
+            calls.append((ids, predict))
+            return 12 if predict else None
+
+        rt = Runtime.__new__(Runtime)
+        rt.pool = None
+        rt.batch = 4
+        rt.model = SimpleNamespace(chunk=chunk, step=lambda t, p, f: chunk([t], p, f))
+        self.assertEqual(rt.prefill(list(range(9)), True), 12)
+        self.assertEqual(
+            calls, [([0, 1, 2, 3], False), ([4, 5, 6, 7], False), ([8], True)]
+        )
+        calls.clear()
+        self.assertIsNone(rt.prefill([1, 2], False))
+        self.assertEqual(calls, [([1, 2], False)])
+
+    def test_batched_experts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from experts import ExpertCache
+        from moe import Experts
+
+        model = Experts.__new__(Experts)
+        model.cache = ExpertCache(0)
+        model.k = 2
+        model.t = {
+            "blk.0.ffn_gate_inp.weight": SimpleNamespace(data=np.eye(4, dtype="f4")),
+            "blk.0.ffn_gate_inp_shexp.weight": SimpleNamespace(data=np.ones(4, "f4")),
+        }
+        rng = np.random.default_rng(42)
+        model.shared = {0: [rng.normal(size=(4, 4)).astype("f4") for _ in range(3)]}
+        tensors = [
+            SimpleNamespace(
+                data=rng.normal(size=(4, 4, 4)).astype("f4"), tensor_type=None
+            )
+            for _ in range(3)
+        ]
+        model.mats = lambda *_: tensors
+        x = rng.normal(size=(4, 4)).astype("f4")
+        with (
+            patch("moe.product", side_effect=lambda a, kind, v: a @ v),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            ref = [model.forward(0, row) for row in x]
+            y, indices = model.forward_batch(0, x, pool)
+            np.testing.assert_allclose(y, [item[0] for item in ref], atol=1e-6)
+            np.testing.assert_array_equal(indices, [item[1] for item in ref])

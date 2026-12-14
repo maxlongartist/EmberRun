@@ -150,6 +150,7 @@ class Chat(BaseHTTPRequestHandler):
                     "completion": self.server.engine is not None,
                     "gpu": self.server.gpu,
                     "gpu_mib": self.server.gpu_mib,
+                    "gpu_experts": self.server.gpu_experts,
                     "batch": self.server.batch,
                     "draft": self.server.draft,
                     "budget": self.server.budget,
@@ -265,6 +266,7 @@ class LocalServer(HTTPServer):
     model_path = None
     threads = 1
     gpu = False
+    gpu_experts = False
     gpu_mib = 0
     batch = 16
     draft = 0
@@ -290,12 +292,19 @@ if __name__ == "__main__":
     parser.add_argument("--model")
     parser.add_argument("--quant", choices=["q8", "q4"], default="q8")
     parser.add_argument("--gpu-head", action="store_true")
-    parser.add_argument("--batch", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--batch", type=int, choices=range(1, 17), default=None)
     parser.add_argument("--draft", type=int, choices=range(5), default=0)
     parser.add_argument("--qwen", nargs=3, metavar=("TRUNK", "TABLE", "TOKENIZER_DIR"))
     parser.add_argument("--expert-cache", type=int, default=0)
     parser.add_argument("--gpu-mib", type=int, default=0)
+    parser.add_argument("--gpu-experts", action="store_true")
     args = parser.parse_args()
+    if args.gpu_experts and not args.qwen:
+        parser.error("--gpu-experts requires --qwen")
+    if args.batch is None:
+        args.batch = 4 if args.qwen else 16
+    if args.qwen and args.batch > 4:
+        parser.error("Qwen supports 1–4 prompt tokens per batch")
     if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and not args.qwen):
         parser.error("--gpu-mib requires Qwen and a budget of 0–398 MiB")
     if args.qwen:
@@ -312,10 +321,17 @@ if __name__ == "__main__":
         with LocalServer(("127.0.0.1", args.port), Chat) as http:
             http.threads = args.threads
             http.budget = args.expert_cache
-            http.gpu = bool(args.gpu_mib)
+            http.gpu = bool(args.gpu_mib or args.gpu_experts)
+            http.gpu_experts = args.gpu_experts
             http.gpu_mib = args.gpu_mib
+            http.batch = args.batch
             http.engine = Runtime(
-                *args.qwen, args.threads, args.expert_cache, gpu_mib=args.gpu_mib
+                *args.qwen,
+                args.threads,
+                args.expert_cache,
+                gpu_mib=args.gpu_mib,
+                batch=args.batch,
+                gpu_experts=args.gpu_experts,
             )
             try:
                 print("Qwen4 completion server on", http.server_address, flush=True)

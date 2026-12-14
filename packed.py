@@ -87,8 +87,9 @@ DENSE_TYPES = {"Q8_0": 34, "IQ4_XS": 136, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210}
 
 
 @lru_cache
-def dense_native():
-    func = ct.CDLL(str(LIB)).dense_mv
+def dense_native(four=False):
+    lib = ct.CDLL(str(LIB))
+    func = lib.dense_four if four else lib.dense_mv
     func.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 3
     func.restype = ct.c_int
     return func
@@ -121,17 +122,29 @@ class PackedMatrix:
     def __matmul__(self, x):
         if x.shape != (self.cols,):
             raise ValueError("Dense vector shape mismatch")
+        return self._apply(x, 1)
+
+    def batch(self, x):
+        if x.ndim != 2 or x.shape[1] != self.cols or not 1 <= len(x) <= 4:
+            raise ValueError("Expected one to four dense vectors")
+        if len(x) == 1:
+            return (self @ x[0])[None, :]
+        block = x if len(x) == 4 else np.pad(x, ((0, 4 - len(x)), (0, 0)))
+        return self._apply(block, 4).reshape(self.rows, 4).T[: len(x)].copy()
+
+    def _apply(self, x, count):
         x = np.require(x, dtype=np.float32, requirements=["C", "A"])
-        out = np.empty(self.rows, dtype=np.float32)
+        out = np.empty(self.rows * count, dtype=np.float32)
+        fn = self.fn if count == 1 else dense_native(True)
 
         def run(start):
-            if not self.fn(
+            if not fn(
                 self.kind,
                 min(chunk, self.rows - start),
                 self.cols,
                 self.data.ctypes.data + start * self.data.strides[0],
                 x.ctypes.data,
-                out.ctypes.data + start * out.itemsize,
+                out.ctypes.data + start * out.itemsize * count,
             ):
                 raise RuntimeError("Invalid dense product")
 
@@ -174,3 +187,10 @@ def recurrent_product(state, q, k, v, decay, beta):
         heads, state.ctypes.data, *(t.ctypes.data for t in inputs), out.ctypes.data
     )
     return out
+
+
+def project(weight, rows):
+    """Apply a matrix to prompt rows without changing per-token reduction order."""
+    if isinstance(weight, PackedMatrix):
+        return weight.batch(rows)
+    return np.stack([weight @ row for row in rows])

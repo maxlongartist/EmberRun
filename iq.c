@@ -10,87 +10,25 @@
 #else
 #define EXPORT
 #endif
-static inline unsigned u16(const uint8_t *p) {
-  return p[0] | (unsigned)p[1] << 8;
-}
-static inline unsigned u32(const uint8_t *p) {
-  return u16(p) | u16(p + 2) << 16;
-}
+#include "iq_layout.h"
 static inline float scale(unsigned bits) {
   _Float16 h;
   uint16_t value = bits;
   memcpy(&h, &value, 2);
   return (float)h;
 }
-static inline unsigned nibble(const uint8_t *p, int i) {
-  return (p[i / 2] >> (4 * (i % 2))) & 15;
-}
 static inline float block_dot(int kind, const uint8_t *p, const float *x,
                               const float *grid, const uint8_t *parity) {
-  unsigned bits = u16(p);
-  if (kind == 56) {
-    bits = 0;
-    for (int i = 0; i < 4; i++)
-      bits |= (u16(p + 48 + 2 * i) >> 12) << (4 * i);
-  }
+  unsigned bits = iq_scale_bits(kind, p);
 #if defined(__AVX2__)
   __m256 acc = _mm256_setzero_ps();
 #else
   float result = 0;
 #endif
   for (int j = 0; j < 32; j++) {
-    unsigned idx = 0, idx2 = 0, sign = 0;
-    float factor = 1, delta = 0;
-    switch (kind) {
-    case 50: {
-      unsigned code = u16(p + 34 + 2 * (j / 4));
-      idx = p[2 + j] + 256 * ((code >> (3 * (j % 4))) & 7);
-      factor = 1 + 2 * ((code >> 12) & 7);
-      delta = (code & 32768) ? -0.125f : 0.125f;
-      break;
-    }
-    case 56: {
-      unsigned hi = nibble(p + 32, j);
-      idx = p[j] + 256 * (hi & 7);
-      delta = (hi & 8) ? -0.125f : 0.125f;
-      factor = 1 + 2 * ((u16(p + 48 + 2 * (j / 8)) >> (3 * ((j / 2) % 4))) & 7);
-      break;
-    }
-    case 66:
-    case 98: {
-      const uint8_t *q = p + 2 + 8 * (j / 4);
-      unsigned mask = u32(kind == 66 ? q + 4 : p + 66 + 4 * (j / 4));
-      sign = parity[(mask >> (7 * (j % 4))) & 127];
-      factor = (0.5f + (mask >> 28)) * (kind == 66 ? 0.25f : 0.5f);
-      if (kind == 66)
-        idx = q[j % 4];
-      else {
-        idx = p[2 + 2 * j];
-        idx2 = p[3 + 2 * j];
-      }
-      break;
-    }
-    case 74: {
-      unsigned code = u16(p + 2 + 2 * j);
-      idx = code & 511;
-      sign = parity[code >> 9];
-      factor = (0.5f + nibble(p + 66, j / 2)) * 0.25f;
-      break;
-    }
-    case 82:
-      idx = p[2 + j] + 256 * ((p[66 + j / 4] >> (2 * (j % 4))) & 3);
-      sign = p[34 + j];
-      factor = (0.5f + nibble(p + 74, j / 2)) * 0.25f;
-      break;
-    case 110: {
-      unsigned hi = (p[66 + j / 4] >> (2 * (j % 4))) & 3;
-      idx = p[2 + 2 * j] + 256 * (hi & 1);
-      idx2 = p[3 + 2 * j] + 128 * (hi & 2);
-      sign = p[74 + j];
-      factor = 1 + 2 * nibble(p + 106, j / 4);
-      break;
-    }
-    }
+    IQGroup group = iq_group(kind, p, j, parity);
+    unsigned idx = group.idx, idx2 = group.idx2, sign = group.sign;
+    float factor = group.factor, delta = group.delta;
     int width = kind >= 98 ? 4 : 8;
     const float *a = grid + idx * width,
                 *b = width == 4 ? grid + idx2 * 4 : a + 4;
@@ -142,15 +80,15 @@ EXPORT int iq_mv(int kind, int rows, int cols, const uint8_t *packed,
 // Dense GGUF products. Decode one 16-value group into registers at a time.
 // The format tag is the byte stride of a block (32 weights for Q8_0,
 // 256 for all other formats). No persistent unpacked matrix is needed.
-static inline float dense_row(int kind, int cols, const uint8_t *p,
-                              const float *x) {
+static inline void dense_row(int kind, int cols, const uint8_t *p,
+                             const float *x, int count, float *out) {
   static const int8_t nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                 1,    13,   25,  38,  53,  69,  89,  113};
   int block = kind == 34 ? 32 : 256;
 #ifdef __AVX2__
-  __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+  __m256 acc[4][2] = {0};
 #else
-  float acc[16] = {0};
+  float acc[4][16] = {0};
 #endif
   for (int b = 0; b < cols; b += block, p += kind) {
     float d = scale(u16(p + (kind == 210 ? 208 : 0)));
@@ -200,8 +138,10 @@ static inline float dense_row(int kind, int cols, const uint8_t *p,
         __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
         v = _mm256_sub_ps(_mm256_mul_ps(v, _mm256_set1_ps(mul)),
                           _mm256_set1_ps(sub));
-        acc[j] = _mm256_add_ps(
-            acc[j], _mm256_mul_ps(v, _mm256_loadu_ps(x + b + i + j * 8)));
+        for (int t = 0; t < count; t++)
+          acc[t][j] = _mm256_add_ps(
+              acc[t][j],
+              _mm256_mul_ps(v, _mm256_loadu_ps(x + t * cols + b + i + j * 8)));
         q = _mm_srli_si128(q, 8);
       }
 #else
@@ -213,23 +153,26 @@ static inline float dense_row(int kind, int cols, const uint8_t *p,
           q = nl[q];
         if (kind == 176 || kind == 210)
           q |= ((hi[j] >> top) & (kind == 210 ? 3 : 1)) << 4;
-        acc[j] += (q * mul - sub) * x[b + i + j];
+        for (int t = 0; t < count; t++)
+          acc[t][j] += (q * mul - sub) * x[t * cols + b + i + j];
       }
 #endif
     }
   }
+  for (int t = 0; t < count; t++) {
 #ifdef __AVX2__
-  __m256 sum = _mm256_add_ps(acc[0], acc[1]);
-  __m128 v =
-      _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
-  v = _mm_hadd_ps(v, v);
-  return _mm_cvtss_f32(_mm_hadd_ps(v, v));
+    __m256 sum = _mm256_add_ps(acc[t][0], acc[t][1]);
+    __m128 v =
+        _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    v = _mm_hadd_ps(v, v);
+    out[t] = _mm_cvtss_f32(_mm_hadd_ps(v, v));
 #else
-  float sum = 0;
-  for (int j = 0; j < 16; j++)
-    sum += acc[j];
-  return sum;
+    float sum = 0;
+    for (int j = 0; j < 16; j++)
+      sum += acc[t][j];
+    out[t] = sum;
 #endif
+  }
 }
 
 EXPORT int dense_mv(int kind, int rows, int cols, const uint8_t *p,
@@ -240,7 +183,20 @@ EXPORT int dense_mv(int kind, int rows, int cols, const uint8_t *p,
   if (rows < 1 || cols < 1 || cols > 65536 || cols % block)
     return 0;
   for (int r = 0; r < rows; r++, p += cols / block * kind)
-    out[r] = dense_row(kind, cols, p, x);
+    dense_row(kind, cols, p, x, 1, out + r);
+  return 1;
+}
+
+// Four prompt rows share every unpacked group. The caller pads the tail.
+EXPORT int dense_four(int kind, int rows, int cols, const uint8_t *p,
+                      const float *x, float *out) {
+  if (kind != 34 && kind != 136 && kind != 144 && kind != 176 && kind != 210)
+    return 0;
+  int block = kind == 34 ? 32 : 256;
+  if (rows < 1 || cols < 1 || cols > 65536 || cols % block)
+    return 0;
+  for (int r = 0; r < rows; r++, p += cols / block * kind)
+    dense_row(kind, cols, p, x, 4, out + 4 * r);
   return 1;
 }
 

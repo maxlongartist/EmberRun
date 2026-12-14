@@ -8,6 +8,8 @@
 
 **CPU update** — [Benchmarks and build instructions](CPU.md) cover AVX2, AVX-512 VNNI and Apple Silicon dot products. Use `--resident 130 --threads 4` for parallel generation with either pack.
 
+**Qwen4 performance** — [Four-token prompt batching and optional CUDA experts](QWEN_BATCH.md) reduced first-token latency in short laptop tests. The CPU path is the default.
+
 ## SmolLM2 checkpoint support
 
 | Input | Tested | How it runs |

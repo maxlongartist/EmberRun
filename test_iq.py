@@ -59,6 +59,15 @@ class Dense(unittest.TestCase):
                 a = a.reshape(7, -1)
                 mat = PackedMatrix(SimpleNamespace(data=a, tensor_type=kind))
                 ref = gguf.dequantize(a, kind)
+                batch = rng.standard_normal((4, 2048)).astype("f4")
+                for nrows in range(1, 5):
+                    xs = batch[:nrows, ::-1]
+                    np.testing.assert_allclose(
+                        mat.batch(xs),
+                        np.stack([mat @ row for row in xs]),
+                        rtol=1e-5,
+                        atol=0.01,
+                    )
                 x = rng.standard_normal(2048).astype("f4")
                 np.testing.assert_allclose(mat @ x, ref @ x, rtol=3e-5, atol=0.1)
                 for j in [
@@ -119,5 +128,8 @@ class Dense(unittest.TestCase):
                 pool,
             )
             y = w @ np.ones(2048, "f4")
+            np.testing.assert_array_equal(
+                w.batch(np.ones((4, 2048), "f4")), np.tile(y, (4, 1))
+            )
         np.testing.assert_array_equal(y[:-1], 2048)
         self.assertEqual(y[-1], 4096)

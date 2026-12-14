@@ -48,6 +48,10 @@ Use `--message "What is the capital of Japan?"` instead of `--prompt` or send on
 
 The first chat saves a snapshot of only the constant system and user-role prefix, before reading any user text. Later calls restore a private copy. This adds approximately 65 MiB of state per running chat server. Raw completions do not need this cache.
 
+## Prompt batching and expert offload
+
+The default prompt batch is four tokens. See [measurements and CUDA expert setup](QWEN_BATCH.md) for the optional `--gpu-experts` mode.
+
 ## Optional Windows CUDA projection
 
 With CUDA 13, Visual Studio 2022 Build Tools and an SM 8.9 GPU, run `build_q6.cmd`. Set `EMBER_TEST_CUDA=1` and run `python -m unittest test_q6` to compare mixed and full GPU products with dequantized NumPy weights. Add `--gpu-mib 64` to qwen.py or server.py with `--qwen`. The default is zero. This option requires packed mode.
@@ -56,14 +60,14 @@ The budget covers contiguous Q6_K output rows, up to 398 MiB for the whole head.
 
 On an RTX 4060 Laptop with a 64 MiB budget, the four prompts below matched all 20 CPU token IDs. Median decode was 1.66 tokens/s versus 1.64 CPU-only. The difference is too small to recommend enabling CUDA by default. The full head was tested on synthetic weights only.
 
-## Packed CPU mode
+## Earlier packed CPU measurements with single-token prefill
 
 The default uses native Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS matrix products for large dense and shared weights, a fused recurrent update and preallocated attention history. Add `--expanded` to qwen.py for the previous FP32 dense and NumPy recurrence path. Both paths use packed routed experts.
 
 Run this twice, adding `--expanded` on the second launch. Allow extra memory for the comparison.
 
 ```sh
-python qwen.py trunk.gguf table.gguf tokenizer_dir --show-ids --tokens 5 \
+python qwen.py trunk.gguf table.gguf tokenizer_dir --batch 1 --show-ids --tokens 5 \
   --prompt "The capital of France is" --prompt "The capital of France is" \
   --prompt "The opposite of hot is" --prompt "A short story about a dog"
 ```

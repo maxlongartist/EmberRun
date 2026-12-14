@@ -15,7 +15,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from moe import Experts, sigmoid
-from packed import DENSE_TYPES, PackedMatrix, recurrent_product
+from packed import DENSE_TYPES, PackedMatrix, project, recurrent_product
 
 MAX_POSITIONS = 2048
 
@@ -186,15 +186,16 @@ class Decoder:
     def mix(self, h, p):
         w = lambda k: self.weight(p + k + ".weight")
         z = rms(h) * w("norm").reshape(4, -1)
-        low = w("down") @ z.ravel() / 4
-        mask = sigmoid(w("up") @ (low * sigmoid(low))).reshape(4, -1)
-        x = (mask * z).mean(axis=0)
+        flat = z.reshape(len(h), -1)
+        low = project(w("down"), flat) / 4
+        mask = sigmoid(project(w("up"), low * sigmoid(low))).reshape(z.shape)
+        x = (mask * z).mean(axis=1)
         if p == "output_hc_":
             return x, None
-        return x, 2 * sigmoid(w("inject") @ z.ravel() / 4)[:, None]
+        return x, 2 * sigmoid(project(w("inject"), flat) / 4)[:, :, None]
 
-    def lookup(self, h):
-        rows = ple_ids(self.history, *self.keys)
+    def lookup(self, h, pos):
+        rows = ple_ids(self.history[max(0, pos - 2) : pos + 1], *self.keys)
         vec = gguf.dequantize(self.table.data[rows], self.table.tensor_type).ravel()
         w = lambda k: self.weight("blk.1.ple_" + k + ".weight")
         key = rms((w("key") @ vec).reshape(4, -1)) * w("norm_key").reshape(4, -1)
@@ -214,53 +215,76 @@ class Decoder:
             self.conv[i] = np.zeros((4, 8192), "f4")
             self.state[i] = np.zeros((32, 128, 128), "f4")
         conv = self.conv[i]
-        conv[:-1] = conv[1:]
-        conv[-1] = w("attn_qkv.weight") @ x
-        a = (conv.T * w("ssm_conv1d.weight")).sum(axis=1)
-        qk, v = np.split((a * sigmoid(a)).reshape(64, 128), [32])
-        qk /= np.sqrt((qk * qk).sum(axis=1, keepdims=True) + 1e-6)
-        q, k = np.split(qk, 2)
-        beta = sigmoid(w("ssm_beta.weight") @ x)
-        alpha = w("ssm_alpha.weight") @ x + w("ssm_dt.bias")
-        decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
-        delta = recurrent_product if self.compact else delta_step
-        y = delta(self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta)
-        z = sigmoid(w("attn_gate.weight") @ x)
-        return w("ssm_out.weight") @ ((rms(y) * w("ssm_norm.weight")).ravel() * z)
+        results = []
+        for row, qkv in zip(x, project(w("attn_qkv.weight"), x), strict=True):
+            conv[:-1] = conv[1:]
+            conv[-1] = qkv
+            a = (conv.T * w("ssm_conv1d.weight")).sum(axis=1)
+            qk, v = np.split((a * sigmoid(a)).reshape(64, 128), [32])
+            qk /= np.sqrt((qk * qk).sum(axis=1, keepdims=True) + 1e-6)
+            q, k = np.split(qk, 2)
+            beta = sigmoid(w("ssm_beta.weight") @ row)
+            alpha = w("ssm_alpha.weight") @ row + w("ssm_dt.bias")
+            decay = np.exp(w("ssm_a") * np.logaddexp(0, alpha))
+            delta = recurrent_product if self.compact else delta_step
+            y = delta(
+                self.state[i], np.tile(q, (2, 1)), np.tile(k, (2, 1)), v, decay, beta
+            )
+            results.append((rms(y) * w("ssm_norm.weight")).ravel())
+        gate = sigmoid(project(w("attn_gate.weight"), x))
+        return project(w("ssm_out.weight"), np.stack(results) * gate)
 
     def attention(self, x, i):
         w = lambda k: self.weight(f"blk.{i}.attn_{k}.weight")
-        pos = len(self.history) - 1
-        q, g = np.split((w("q") @ x).reshape(16, 512), 2, axis=1)
-        q = rotary(rms(q) * w("q_norm"), pos)
-        k = rotary(rms((w("k") @ x).reshape(2, 256)) * w("k_norm"), pos)
-        v = (w("v") @ x).reshape(2, 256)
-        keys, values = append_kv(self.kv, i, pos, k, v)
-        logits = q.reshape(2, 8, 256) @ keys.transpose(0, 2, 1) / 16
-        prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
-        prob /= prob.sum(axis=-1, keepdims=True)
-        return w("output") @ ((prob @ values).reshape(16, 256) * sigmoid(g)).ravel()
+        queries = project(w("q"), x)
+        keys = project(w("k"), x)
+        values = project(w("v"), x)
+        results = []
+        for pos, (query, key, value) in enumerate(
+            zip(queries, keys, values, strict=True), len(self.history) - len(x)
+        ):
+            q, g = np.split(query.reshape(16, 512), 2, axis=1)
+            q = rotary(rms(q) * w("q_norm"), pos)
+            k = rotary(rms(key.reshape(2, 256)) * w("k_norm"), pos)
+            past_k, past_v = append_kv(self.kv, i, pos, k, value.reshape(2, 256))
+            logits = q.reshape(2, 8, 256) @ past_k.transpose(0, 2, 1) / 16
+            prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
+            prob /= prob.sum(axis=-1, keepdims=True)
+            results.append(((prob @ past_v).reshape(16, 256) * sigmoid(g)).ravel())
+        return project(w("output"), np.stack(results))
 
     def step(self, token, pool, predict=True):
-        if len(self.history) >= MAX_POSITIONS or not 0 <= token < 248320:
+        return self.chunk([token], pool, predict)
+
+    def chunk(self, ids, pool, predict=True):
+        start = len(self.history)
+        if (
+            not 1 <= len(ids) <= 4
+            or start + len(ids) > MAX_POSITIONS
+            or any(not 0 <= t < 248320 for t in ids)
+        ):
             raise ValueError("Unsupported context or token")
         self.pool = pool
-        self.history.append(token)
+        self.history.extend(ids)
         t = self.t["token_embd.weight"]
-        h = np.tile(gguf.dequantize(t.data[token : token + 1], t.tensor_type), (4, 1))
+        embed = gguf.dequantize(t.data[ids], t.tensor_type)
+        h = np.repeat(embed[:, None, :], 4, axis=1)
         for i in range(self.moe.layers):
             if i == 1:
-                h = self.lookup(h)
+                h = np.stack(
+                    [self.lookup(row, pos) for pos, row in enumerate(h, start)]
+                )
             x, inject = self.mix(h, f"blk.{i}.hc_attn_")
-            h += inject * (self.attention(x, i) if i % 4 == 3 else self.recurrent(x, i))
+            y = self.attention(x, i) if i % 4 == 3 else self.recurrent(x, i)
+            h += inject * y[:, None, :]
             x, inject = self.mix(h, f"blk.{i}.hc_ffn_")
-            y, _ = self.moe.forward(i, x, pool)
-            h += inject * y
+            y, _ = self.moe.forward_batch(i, x, pool)
+            h += inject * y[:, None, :]
             if not np.isfinite(h).all():
                 raise FloatingPointError(i)
         if predict:
-            z, _ = self.mix(h, "output_hc_")
-            logits = self.weight("output.weight") @ z
+            z, _ = self.mix(h[-1:], "output_hc_")
+            logits = self.weight("output.weight") @ z[0]
             if not np.isfinite(logits).all():
                 raise FloatingPointError("logits")
             return int(logits.argmax())
@@ -285,16 +309,31 @@ def tokenizer(path):
 class Runtime:
     max_tokens = MAX_POSITIONS + 1
 
-    def __init__(self, trunk, table, vocab, threads=4, mib=0, compact=True, gpu_mib=0):
+    def __init__(
+        self,
+        trunk,
+        table,
+        vocab,
+        threads=4,
+        mib=0,
+        compact=True,
+        gpu_mib=0,
+        batch=4,
+        gpu_experts=False,
+    ):
         from packed import delta_native, dense_native, native
 
         try:
             native()
             if compact:
                 dense_native()
+                dense_native(True)
                 delta_native()
         except (AttributeError, OSError) as exc:
             raise RuntimeError("Rebuild iq.c as described in QWEN.md") from exc
+        if batch not in (1, 2, 3, 4):
+            raise ValueError("Expected 1–4 prompt tokens")
+        self.batch = batch
         self.tok = tokenizer(vocab)
         self.model = Decoder(trunk, table, mib, compact)
         self.model_id = (
@@ -314,8 +353,19 @@ class Runtime:
             self.head = SplitHead(self.model.t["output.weight"], gpu_mib, self.pool)
             self.model.dense["output.weight"] = self.head
 
+        if gpu_experts:
+            from routed import RoutedGPU
+
+            try:
+                self.model.moe.gpu = RoutedGPU()
+            except (OSError, RuntimeError, AttributeError):
+                self.close()
+                raise
+
     def close(self):
         self.pool.shutdown()
+        if self.model.moe.gpu is not None:
+            self.model.moe.gpu.close()
         if self.head is not None:
             self.head.close()
 
@@ -351,6 +401,18 @@ class Runtime:
             248069,
         ]
 
+    batch = 1
+
+    def prefill(self, ids, predict):
+        for start in range(0, len(ids), self.batch):
+            part = ids[start : start + self.batch]
+            last = predict and start + len(part) == len(ids)
+            if len(part) == 1:
+                token = self.model.step(part[0], self.pool, last)
+            else:
+                token = self.model.chunk(part, self.pool, last)
+        return token
+
     def generate(self, ids, n):
         if not ids or n < 1 or len(ids) + n > self.max_tokens:
             raise ValueError("Input plus output exceeds the short-context limit")
@@ -360,14 +422,12 @@ class Runtime:
             prefix = self.chat_prefix() if ids[0] == 248045 else []
             if prefix and len(ids) > len(prefix) and ids[: len(prefix)] == prefix:
                 if self.prefix_state is None:
-                    for t in prefix:
-                        model.step(t, self.pool, False)
+                    self.prefill(prefix, False)
                     self.prefix_state = model.snapshot()
                 else:
                     model.restore(self.prefix_state)
                 ids = ids[len(prefix) :]
-            for i, t in enumerate(ids):
-                token = model.step(t, self.pool, i == len(ids) - 1)
+            token = self.prefill(ids, True)
             first = time.perf_counter()
             out = [token]
             while len(out) < n and out[-1] not in self.stops:
@@ -408,6 +468,8 @@ if __name__ == "__main__":
         default=0,
         help="Windows CUDA Q6 output weight budget, 0–398 MiB",
     )
+    p.add_argument("--batch", type=int, choices=range(1, 5), default=4)
+    p.add_argument("--gpu-experts", action="store_true")
     args = p.parse_args()
     if not 0 <= args.gpu_mib <= 398 or (args.gpu_mib and args.expanded):
         p.error("Use 0–398 MiB for packed mode or 0 for expanded")
@@ -419,6 +481,8 @@ if __name__ == "__main__":
         args.cache_mib,
         not args.expanded,
         args.gpu_mib,
+        args.batch,
+        args.gpu_experts,
     )
     print("Loaded", flush=True)
     try:

@@ -20,6 +20,8 @@ With template reuse enabled in the CLI, time to first token was 17.23 s on the f
 
 ## Reproduce
 
+These measurements predate [four-token batching](QWEN_BATCH.md). Pass `--batch 1` for the earlier single-token configuration.
+
 Use [the Qwen4 build instructions](QWEN.md) with the original first and second GGUF shards. Query each server's model list and substitute its model ID. Use the server's configured authentication where required. Keep authentication out of saved transcripts.
 
 ```json
