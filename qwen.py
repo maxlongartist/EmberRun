@@ -438,9 +438,12 @@ class Decoder:
                 )
             # Placement is lazy. After the first chunk an eligible layer can
             # keep the attention residual on device through the FFN mixer.
+            selection = None
             ffn = self.mixers.get((i, False))
             if ffn and (i in self.device_attention or i in self.device_recurrent):
-                x, inject, h = self.mixers[i, True](
+                if ffn.router is None and self.moe.k == 8:
+                    ffn.place_router(self.moe.t[f"blk.{i}.ffn_gate_inp.weight"].data)
+                x, inject, h, selection = self.mixers[i, True](
                     h, start, len(self.checkpoints), ffn=ffn
                 )
             else:
@@ -453,7 +456,7 @@ class Decoder:
                     y = self.recurrent(x, i, projected)
                 h += inject * y[:, None, :]
                 x, inject, _ = self.layer_mix(h, i, False)
-            y, _ = self.moe.forward_batch(i, x, pool)
+            y, _ = self.moe.forward_batch(i, x, pool, selection=selection)
             h += inject * y[:, None, :]
             if not np.isfinite(h).all():
                 raise FloatingPointError(i)

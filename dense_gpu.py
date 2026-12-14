@@ -35,7 +35,7 @@ class DenseStore:
             [ct.c_void_p, ct.POINTER(_Matrix)] + [ct.c_int] * 3 + [ct.c_void_p] * 2
         )
         lib.dense_group.restype = ct.c_int
-        lib.dense_mixer_v4.argtypes = [
+        lib.dense_mixer_v5.argtypes = [
             ct.c_void_p,
             ct.POINTER(_Matrix),
             ct.c_int,
@@ -49,11 +49,12 @@ class DenseStore:
             ct.c_int,
             ct.c_int,
             ct.POINTER(_Matrix),
+            ct.c_size_t,
             ct.c_size_t,
         ]
         lib.dense_download.argtypes = lib.dense_upload.argtypes
         lib.dense_download.restype = ct.c_int
-        lib.dense_mixer_v4.restype = ct.c_int
+        lib.dense_mixer_v5.restype = ct.c_int
         self.groups = {}
         self.handle = lib.dense_new(self.size)
         if not self.handle:
@@ -208,6 +209,7 @@ class Mixer:
         return cls(store, start, (down, up, *following), cache)
 
     def __init__(self, store, start, weights, cache):
+        self.router = None
         self.cache = cache
         self.rec = self.slots = self.current = 0
         self.valid = 0
@@ -217,6 +219,28 @@ class Mixer:
             *(_Matrix(w.offset, w.kind, w.rows, w.cols) for w in weights)
         )
         self.widths = [2048] if cache is not None else [w.rows for w in weights[2:]]
+
+    def place_router(self, weights):
+        """Try once after the trunk has claimed its dense weight budget."""
+        if self.router is not None:
+            return
+        store = self.store
+        start = (store.used + 3) & ~3
+        if (
+            len(self.desc) != 2
+            or weights.shape != (256, 2048)
+            or weights.dtype != np.float32
+            or store.size - start < weights.nbytes
+        ):
+            self.router = 0
+            return
+        data = np.ascontiguousarray(weights)
+        if not store.handle or not store.lib.dense_upload(
+            store.handle, start, data.nbytes, data.ctypes.data
+        ):
+            raise RuntimeError("Router upload failed")
+        store.used = start + data.nbytes
+        self.router = start
 
     def snapshot(self, count):
         if self.cache is None or not self.store.handle or not 0 <= count <= self.valid:
@@ -348,8 +372,9 @@ class Mixer:
                 "Expected a resident attention or recurrent mixer and a plain FFN mixer in the same store"
             )
         width = 8192 if ffn is not None else sum(self.widths)
-        out = np.empty(n * (2052 + width), dtype=np.float32)
-        if not self.store.lib.dense_mixer_v4(
+        router = (ffn.router or 0) if ffn is not None else 0
+        out = np.empty(n * (2052 + width + (17 if router else 0)), dtype=np.float32)
+        if not self.store.lib.dense_mixer_v5(
             self.store.handle,
             self.desc,
             len(self.desc),
@@ -364,6 +389,7 @@ class Mixer:
             int(bool(checkpoints)),
             ffn.desc if ffn is not None else None,
             ffn.start if ffn is not None else 0,
+            router,
         ):
             raise RuntimeError("CUDA mixer failed")
         if self.cache is not None or (self.slots and not checkpoints):
@@ -372,7 +398,9 @@ class Mixer:
         inject = out[n * 2048 : n * 2052].reshape(n, 4, 1)
         pos = n * 2052
         if ffn is not None:
-            return x, inject, out[pos:].reshape(n, 4, 2048)
+            end = pos + n * 8192
+            selection = out[end:].reshape(n, 17) if router else None
+            return x, inject, out[pos:end].reshape(n, 4, 2048), selection
         extra = []
         for width in self.widths:
             extra.append(out[pos : pos + n * width].reshape(n, width))

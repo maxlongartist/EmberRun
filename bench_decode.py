@@ -40,6 +40,9 @@ def measure(engine, prompt, tokens):
         "proposed": engine.proposed,
         "cuda_attention_layers": len(engine.model.device_attention),
         "cuda_recurrent_layers": len(engine.model.device_recurrent),
+        "cuda_router_layers": sum(
+            bool(m and m.router) for m in engine.model.mixers.values()
+        ),
         "request_cache": request_cache(before, after),
         "cumulative_cache": after,
     }

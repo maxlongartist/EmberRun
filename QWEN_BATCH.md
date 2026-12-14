@@ -179,7 +179,7 @@ Median local decode increased from 8.602 to 9.500 tokens/s (+10.4%). All three S
 
 ## GPU recurrent state
 
-Rebuild with `build_dense.cmd` for the `dense_mixer_v4` interface. Keep `recurrent.cuh` beside `dense.cu`. With `--gpu-dense`, eligible Qwen4 layers now compute the four-tap convolution, query/key normalization, decay and delta update, gated normalization and output projection on the same CUDA stream. The state stays in FP32 between steps. The host still handles routing and residual updates.
+Rebuild with `build_dense.cmd` for the `dense_mixer_v5` interface. Keep `recurrent.cuh` beside `dense.cu`. With `--gpu-dense`, eligible Qwen4 layers now compute the four-tap convolution, query/key normalization, decay and delta update, gated normalization and output projection on the same CUDA stream. The state stays in FP32 between steps. The host handles cache placement and the final expert residual update.
 
 Each layer needs about 0.63 MiB of parameters plus 2.125 MiB for each retained state. With `--mtp 1`, 30 layers use about 146 MiB in addition to their projections. A layer that cannot fit falls back to CPU recurrence. More state can displace other weights under a fixed budget. Check `cuda_recurrent_layers` and `cuda_attention_layers` in `bench_decode.py` to see actual placement.
 
@@ -219,7 +219,7 @@ These are local measurements without model loading or HTTP. The prompts also inf
 
 ## Paired CUDA mixers
 
-Rebuild the dense DLL with `build_dense.cmd`. After the first chunk places the weights, a fully resident attention or recurrent layer can pass its updated FP32 residual directly to the feed-forward mixer. Each pair now needs one host upload and one stream synchronization. It returns the updated residual, routing input and feed-forward injection scales. Host routing and expert evaluation still follow. Layers with incomplete GPU placement retain separate calls.
+Rebuild the dense DLL with `build_dense.cmd`. After the first chunk places the weights, a fully resident attention or recurrent layer can pass its updated FP32 residual directly to the feed-forward mixer. Each pair now needs one host upload and one stream synchronization. It returns the updated residual, routing input and feed-forward injection scales. Expert evaluation follows the paired call. Layers with incomplete GPU placement retain separate calls.
 
 The CUDA tests compare both paths for one to four rows, requiring exact equality of the residual, routing input and scales. The residual kernel rounds the multiply and add separately to match the host.
 
@@ -234,3 +234,23 @@ With the same laptop, model and command as the [cache test](#expert-cache-locali
 | Story | 11.014 | 11.553 | 1.754 / 13.285 | 1.731 / 12.724 |
 
 Median local decode rose 4.9% from 11.361 to 11.915 tokens/s. Median throughput including prefill rose from 9.63 to 10.06 tokens/s. Token hashes, acceptance counts and expert transfers matched for all three 128-token runs. This was one pass without HTTP. Page cache, temperature and clock speeds were uncontrolled.
+
+## CUDA expert routing
+
+Rebuild with `build_dense.cmd` for `dense_mixer_v5`. Once the trunk weights have been placed, each eligible feed-forward mixer tries to reserve another 2 MiB inside the dense budget for its 256 × 2048 FP32 router. All 40 routers together require 80 MiB. The CPU handles layers that do not fit. Check `cuda_router_layers` in `bench_decode.py` for actual placement.
+
+The GPU reads the feed-forward input directly from the paired mixer. It computes all 256 scores per token, selects eight experts in descending order with lower IDs first on ties, and normalizes their probabilities. The same download carries the eight IDs, eight probabilities and the score gap between eighth and ninth. For gaps at or below 0.0001 or nonfinite scores the host repeats routing on the same input. This threshold is a heuristic. Floating-point reduction order can change probabilities and rankings on other inputs.
+
+An untimed replay of the three prompts after the timed run checked 21,480 routing decisions against the CPU calculation for the same input rows. All eight IDs matched in order for every decision after 55 host fallbacks. This checks routing within the new build. The generated token hashes provide a separate check against the previous build.
+
+### Router benchmark
+
+On the same Ryzen 7 7840HS and RTX 4060 Laptop with Heretic IQ3_XXS and BF16 per-layer embeddings, the GPU router ran first, followed by the untimed audit and then `9352b59` in a fresh process. Both timed runs used the [cache benchmark command](#expert-cache-locality), with 2,048 MiB for dense weights, 4,096 MiB for expert caching and MTP width one.
+
+| Prompt | CPU routing tok/s | GPU routing tok/s | CPU first / total s | GPU first / total s |
+|---|---:|---:|---:|---:|
+| B-tree | 11.680 | 12.227 | 5.616 / 16.489 | 5.270 / 15.657 |
+| Linked lists | 13.263 | 14.291 | 1.686 / 11.261 | 1.550 / 10.437 |
+| Story | 11.692 | 12.299 | 1.762 / 12.624 | 1.628 / 11.954 |
+
+Median local decode increased 5.2% from 11.692 to 12.299 tokens/s. Including prompt processing, throughput rose from 10.14 to 10.71 tokens/s. All 40 routers fit. All three 128-token hashes, expert cache counts and draft acceptance counts matched. These are single-pass measurements without HTTP, with uncontrolled clock speeds, temperature and page cache. The [streaming comparison](COMPARISON.md) predates GPU routing.

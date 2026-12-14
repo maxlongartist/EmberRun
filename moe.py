@@ -25,6 +25,19 @@ def route(scores, k):
     return ids, prob / prob.sum()
 
 
+def select_routes(router, rows, k, selection):
+    if selection is None:
+        return [route(router @ x, k) for x in rows]
+    if k != 8 or selection.shape != (len(rows), 17):
+        raise ValueError("Invalid device routes")
+    # A different FP32 reduction order can swap experts at the cutoff.
+    # Recompute close or nonfinite scores with the original host path.
+    return [
+        (s[:8].astype(np.intp), s[8:16]) if s[16] > 1e-4 else route(router @ x, k)
+        for s, x in zip(selection, rows, strict=True)
+    ]
+
+
 def gated(mv, x):
     g = mv(0, x)
     return mv(2, (g * sigmoid(g)) * mv(1, x))
@@ -57,11 +70,11 @@ class Experts:
         y, ids = self.forward_batch(layer, x[None, :], pool, reference)
         return y[0], ids[0]
 
-    def forward_batch(self, layer, rows, pool=None, reference=False):
+    def forward_batch(self, layer, rows, pool=None, reference=False, *, selection=None):
         """Schedule all routed products together, preserving each token's route order."""
         prefix = f"blk.{layer}.ffn_gate_inp"
         router = self.t[prefix + ".weight"].data
-        routes = [route(router @ x, self.k) for x in rows]
+        routes = select_routes(router, rows, self.k, None if reference else selection)
         tensors = self.mats(layer, "exps")
         direct = self.gpu is not None and not reference and not self.cache.budget
         if direct:

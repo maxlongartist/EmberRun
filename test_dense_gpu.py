@@ -12,17 +12,43 @@ class TestDenseGPU(unittest.TestCase):
     def check_pair(self, mixer, ffn, rows):
         self.assertRaises(ValueError, mixer, rows(1), ffn=mixer)
         self.assertRaises(ValueError, ffn, rows(1), ffn=ffn)
+        from moe import route, select_routes
+
+        rng = np.random.default_rng(555)
+        router = rng.standard_normal((256, 2048), dtype="f4") / 50
         for n in range(1, 5):
+            if n == 2:
+                ffn.place_router(router)
+                self.assertTrue(ffn.router)
             h = rows(n)
             mixer.valid = 0
             _, scale, (y,) = mixer(h)
             residual = h + scale * y[:, None, :]
             x, inject, _ = ffn(residual)
             mixer.valid = 0
-            actual, scales, updated = mixer(h, ffn=ffn)
+            actual, scales, updated, selection = mixer(h, ffn=ffn)
+            if n == 1:
+                self.assertIsNone(selection)
+            else:
+                for row, s in zip(x, selection, strict=True):
+                    ids, prob = route(router @ row, 8)
+                    np.testing.assert_array_equal(s[:8], ids)
+                    np.testing.assert_allclose(s[8:16], prob, atol=2e-6)
+                    self.assertGreaterEqual(s[16], 0)
+                selection[:] = 0
+                routes = select_routes(router, x, 8, selection)
+                for row, (ids, _) in zip(x, routes, strict=True):
+                    np.testing.assert_array_equal(ids, route(router @ row, 8)[0])
             np.testing.assert_array_equal(updated, residual)
             np.testing.assert_array_equal(actual, x)
             np.testing.assert_array_equal(scales, inject)
+        mixer.valid = 0
+        # All scores tie for a zero input. Exercise the one-row kernel and
+        # the stable expert ordering even though the host rechecks this case.
+        _, _, _, selection = mixer(np.zeros((1, 4, 2048), "f4"), ffn=ffn)
+        np.testing.assert_array_equal(selection[0, :8], np.arange(8))
+        np.testing.assert_array_equal(selection[0, 8:16], np.full(8, 0.125))
+        self.assertEqual(selection[0, 16], 0)
         mixer.valid = 0
 
     def test_budget(self):
@@ -204,6 +230,12 @@ class TestDenseGPU(unittest.TestCase):
         check(rows(4), 2044)
         self.assertRaises(ValueError, mixer, rows(1), 2048)
         # Constrain the remaining budget to just the mixer parameters.
+        store.size = store.used + 5 * 8192 * 4
+        limited = Mixer.place(store, norm, down, up, inject)
+        limited.place_router(np.zeros((256, 2048), "f4"))
+        self.assertEqual(limited.router, 0)
+        self.assertEqual(store.used, store.size)
+
         store.size = store.used + 5 * 8192 * 4
         partial = Mixer.place(store, norm, down, up, inject, (q, k, v), (out, qn, kn))
         self.assertIsNone(partial.cache)

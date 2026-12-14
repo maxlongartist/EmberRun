@@ -398,16 +398,100 @@ __global__ void apply_residual(float *h, const float *inject,
   h[i] = __fadd_rn(h[i], __fmul_rn(inject[i / 2048], projected[j]));
 }
 
+// The FFN mixer leaves its routing input in x. One warp computes each
+// expert score, sharing each weight load across the verification window.
+template <int batch>
+__global__ void router_scores(const float *x, const float *weights,
+                              float *scores, int count) {
+  int id = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  float sum[batch] = {};
+  for (int col = lane; col < 2048; col += 32) {
+    float w = weights[id * 2048 + col];
+#pragma unroll
+    for (int t = 0; t < batch; t++)
+      if (t < count)
+        sum[t] += w * x[t * 2048 + col];
+  }
+#pragma unroll
+  for (int t = 0; t < batch; t++)
+    if (t < count) {
+      for (int step = 16; step; step /= 2)
+        sum[t] += __shfl_down_sync(0xffffffff, sum[t], step);
+      if (!lane)
+        scores[t * 256 + id] = sum[t];
+    }
+}
+
+// Keep the lowest expert ID on ties, as in stable descending argsort.
+// Return the gap at the selection boundary to flag close calls for host review.
+__global__ void router_select(const float *scores, float *out) {
+  int t = blockIdx.x, lane = threadIdx.x;
+  float values[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++)
+    values[i] = scores[t * 256 + lane + 32 * i];
+  out += 17 * t;
+  bool finite = true;
+#pragma unroll
+  for (int i = 0; i < 8; i++)
+    finite = finite && isfinite(values[i]);
+  if (!__all_sync(0xffffffff, finite)) {
+    if (!lane)
+      out[16] = -1.f;
+    return;
+  }
+  float best[9];
+  for (int k = 0; k < 9; k++) {
+    float v = -CUDART_INF_F;
+    int id = 256;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      if (values[i] > v) {
+        v = values[i];
+        id = lane + i * 32;
+      }
+    }
+    for (int step = 16; step; step /= 2) {
+      float alt = __shfl_xor_sync(0xffffffff, v, step);
+      int other = __shfl_xor_sync(0xffffffff, id, step);
+      if (alt > v || (alt == v && other < id)) {
+        v = alt;
+        id = other;
+      }
+    }
+    best[k] = v;
+    if (!lane && k < 8)
+      out[k] = float(id);
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+      if (lane + i * 32 == id)
+        values[i] = -CUDART_INF_F;
+  }
+  if (!lane) {
+    out[16] = best[7] - best[8];
+    float maximum = best[0], sum = 0;
+    for (int i = 0; i < 8; i++) {
+      best[i] = expf(best[i] - maximum);
+      sum += best[i];
+    }
+    for (int i = 0; i < 8; i++)
+      out[8 + i] = best[i] / sum;
+  }
+}
+
 // Fixed layout: down, up, then optional attention projections.
 // Output packs the mixed vector, four injection scales, then projections.
-EXPORT int dense_mixer_v4(Store *s, const Matrix *w, int n, size_t params,
+EXPORT int dense_mixer_v5(Store *s, const Matrix *w, int n, size_t params,
                           int count, const float *h, float *out, size_t attn,
                           int start, int slots, int current, int save,
-                          const Matrix *ffn, size_t fparams) {
+                          const Matrix *ffn, size_t fparams, size_t router) {
   if (!s || !w || !h || !out || count < 1 || count > 4 || n < 2 || n > 6 ||
       params % 4 || params > s->size ||
       5 * 8192 * sizeof(float) > s->size - params || w[0].cols != 8192 ||
       w[0].rows != 256 || w[1].cols != 256 || w[1].rows != 8192)
+    return 0;
+  if (router && (!ffn || router % 4 || router > s->size ||
+                 256 * 2048 * sizeof(float) > s->size - router))
     return 0;
   bool full = n == 6;
   if (ffn && ((!full && !slots) || fparams % 4 || fparams > s->size ||
@@ -492,6 +576,19 @@ EXPORT int dense_mixer_v4(Store *s, const Matrix *w, int n, size_t params,
     ok = cudaGetLastError() == cudaSuccess &&
          run_hc(s, ffn, count, fparams, input, qkv);
     width = 2052 + 8192;
+    if (ok && router) {
+      const float *weights = reinterpret_cast<const float *>(s->pool + router);
+      float *scores = qkv + count * 17;
+      if (count == 1)
+        router_scores<1>
+            <<<64, 128, 0, s->stream>>>(d->x, weights, scores, count);
+      else
+        router_scores<4>
+            <<<64, 128, 0, s->stream>>>(d->x, weights, scores, count);
+      router_select<<<count, 32, 0, s->stream>>>(scores, qkv);
+      width += 17;
+      ok = cudaGetLastError() == cudaSuccess;
+    }
   }
   bytes = count * width * sizeof(float);
   ok = ok && cudaMemcpyAsync(s->output, d->y, bytes, cudaMemcpyDeviceToHost,
