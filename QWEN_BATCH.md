@@ -16,9 +16,15 @@ set OPENBLAS_NUM_THREADS=1
 python server.py --qwen first.gguf second.gguf tokenizer_dir --threads 4 --gpu-experts --port 8766
 ```
 
-The CPU computes routing and shared expert outputs. Each layer stages the selected eight experts per token in packed form and sends them to the GPU. The GPU computes gate, up, activation and down projections. The CPU combines results. Expert weights remain mapped from the GGUF on the host. With only `--gpu-experts`, repeated experts still incur transfers.
+The CPU computes routing and, unless offloaded through the dense store, the shared expert. Each layer selects eight routed experts per token. Only missing weights are staged in packed form. The GPU computes gate, up, activation and down projections. The CPU combines results. Expert weights remain mapped from the GGUF on the host. With only `--gpu-experts`, repeated experts still incur transfers.
 
 The CUDA workspace reserves about 42 MiB of device buffers and 41 MiB of pinned host memory, plus the CUDA context and driver overhead. Startup checks for at least 192 MiB of extra free VRAM after accounting for the device buffer. If allocation fails, restart without `--gpu-experts`. The separate `--gpu-mib` limit applies only to the output projection.
+
+### Asynchronous expert evaluation
+
+Rebuild `ember_routed.dll` with `build_routed.cmd` after upgrading. The v4 library owns a nonblocking CUDA stream and pinned input, staging and output buffers. A new cache entry packs gate, up and down into one transfer. Uncached experts are still transferred in groups by operation. The up kernel now applies the activation using the gate output. This saves a kernel launch for each layer.
+
+With the default zero MiB CPU expert cache, the decoder builds an address table for each mapped layer on first use. These tables take 240 KiB on a 64-bit machine for 40 layers. The decoder queues the routed work, computes the shared expert, then waits for the routed results before combining them in route order. One batch can be in flight per store. A nonzero CPU expert cache keeps the original host lookup and worker path to honor that budget.
 
 ## Resident weights
 
@@ -128,3 +134,15 @@ Heretic IQ3_XXS with BF16 PLE, RTX 4060 Laptop and Ryzen 7 7840HS, four workers,
 | Story | 5.343 | 6.025 | 3.365 / 15.159 | 3.245 / 13.704 | 2f5aa590039c0f26 |
 
 Median decode rose from 5.280 to 6.025 tokens/s (+14.1%). The sample is small and run order, page cache and laptop power management can affect timings. GPU activation rounding can also change outputs on other inputs. See the [separate 128-token streaming comparison](COMPARISON.md) for the PolyStrata baseline.
+
+### Asynchronous expert results
+
+Same laptop, model and budgets as the grouped projection test. This time the asynchronous build ran first, followed by c7c3c2c. Each process handled all three prompts locally, using `--tokens 128` with the command above. Each pair produced identical SHA-256 hashes for the 128 generated token IDs. Both runs uploaded exactly 34,826,330,112 bytes of routed weights across the three responses.
+
+| Prompt | c7c3c2c decode tok/s | Async decode tok/s | Prior first / total s | Async first / total s | Token hash prefix |
+|---|---:|---:|---:|---:|---|
+| B-tree | 5.769 | 6.548 | 7.314 / 29.330 | 7.064 / 26.464 | a2c51cfa452b9a1f |
+| Linked lists | 5.997 | 6.663 | 2.969 / 24.152 | 2.868 / 21.934 | 700a5284c7c845e8 |
+| Story | 6.077 | 6.879 | 3.152 / 24.054 | 2.961 / 21.426 | adb874dcc5bb1233 |
+
+Median decode improved 11.1% in this run. These results measure the combined change to staging, kernel launches and scheduling. A single pass cannot isolate each contribution or control for thermal drift. The timing run preceded a final per-row route-length validation check and import cleanup. The [PolyStrata comparison](COMPARISON.md) uses a separate streaming client and includes transport latency.

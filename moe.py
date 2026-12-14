@@ -8,8 +8,8 @@ from time import perf_counter
 import gguf
 import numpy as np
 
-from experts import ExpertCache
 from dense_gpu import group
+from experts import ExpertCache
 from packed import DENSE_TYPES, TYPES, PackedMatrix, product, project
 
 
@@ -63,13 +63,17 @@ class Experts:
         router = self.t[prefix + ".weight"].data
         routes = [route(router @ x, self.k) for x in rows]
         tensors = self.mats(layer, "exps")
-        jobs = []
-        for x, (ids, _) in zip(rows, routes, strict=True):
-            for idx in ids:
-                parts = tuple(t.data[idx] for t in tensors)
-                if not reference:
-                    parts = self.cache.get((layer, int(idx)), parts)
-                jobs.append((x, parts))
+        direct = self.gpu is not None and not reference and not self.cache.budget
+        if direct:
+            self.gpu.begin(layer, rows, tensors, routes)
+        else:
+            jobs = []
+            for x, (ids, _) in zip(rows, routes, strict=True):
+                for idx in ids:
+                    parts = tuple(t.data[idx] for t in tensors)
+                    if not reference:
+                        parts = self.cache.get((layer, int(idx)), parts)
+                    jobs.append((x, parts))
 
         def expert(job):
             x, parts = job
@@ -83,13 +87,13 @@ class Experts:
             return gated(mv, x)
 
         pending = None
-        if self.gpu is not None and not reference:
+        if self.gpu is not None and not reference and not direct:
             keys = [layer * 256 + int(idx) for ids, _ in routes for idx in ids]
             if pool is None:
                 outputs = self.gpu.forward(rows, tensors, jobs, keys)
             else:
                 pending = pool.submit(self.gpu.forward, rows, tensors, jobs, keys)
-        else:
+        elif not direct:
             outputs = map(expert, jobs) if pool is None else pool.map(expert, jobs)
         try:
             if layer not in self.shared:
@@ -111,7 +115,9 @@ class Experts:
             )
             gate = self.t[prefix + "_shexp.weight"].data
         finally:
-            if pending is not None:
+            if direct:
+                outputs = self.gpu.finish()
+            elif pending is not None:
                 outputs = pending.result()
         if not isinstance(outputs, np.ndarray):
             outputs = np.stack(list(outputs))

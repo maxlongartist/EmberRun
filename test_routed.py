@@ -1,5 +1,6 @@
 import os
 import unittest
+from itertools import pairwise
 from types import SimpleNamespace
 
 import gguf
@@ -76,11 +77,14 @@ class ResidencyTests(unittest.TestCase):
         sizes = [246 * 4096, 330 * 4096] * 20
         cache = Residency(4096, sizes)
         self.assertGreater(cache.slots, Residency(4096).slots)
-        spans = sorted((base, base + n * count) for n, groups in cache.groups.items()
-                       for base, count, _ in groups)
+        spans = sorted(
+            (base, base + n * count)
+            for n, groups in cache.groups.items()
+            for base, count, _ in groups
+        )
         self.assertEqual(spans[-1][1], cache.bytes)
         self.assertLessEqual(cache.bytes, 4096 << 20)
-        for a, b in zip(spans, spans[1:]):
+        for a, b in pairwise(spans):
             self.assertEqual(a[1], b[0])
         for key in (0, 256):
             size = sizes[key // 256]
@@ -145,3 +149,81 @@ class ResidencyTests(unittest.TestCase):
             self.assertGreater(gpu.cache.hits, 0)
         finally:
             gpu.close()
+
+
+class IndexedExperts(unittest.TestCase):
+    def setUp(self):
+        self.tensors = [
+            SimpleNamespace(
+                tensor_type=gguf.GGMLQuantizationType.IQ2_XXS,
+                data=np.empty((256, n, 4096 * 66 // n), dtype="u1"),
+            )
+            for n in (512, 512, 2048)
+        ]
+
+    def test_addresses(self):
+        from routed import index_layer
+
+        owners, kinds, ptrs = index_layer(self.tensors)
+        self.assertEqual(kinds.tolist(), [66] * 3)
+        for i, a in enumerate(owners):
+            for j in (0, 7, 255):
+                self.assertEqual(ptrs[j, i], a[j].ctypes.data)
+        self.tensors[0].data = owners[0][::-1]
+        self.assertRaises(ValueError, index_layer, self.tensors)
+
+    @unittest.skipUnless(os.getenv("EMBER_TEST_ROUTED") == "1", "Requires CUDA")
+    def test_pending_and_mixed_misses(self):
+        rng = np.random.default_rng(771)
+        ids = np.array([255, 3, 2, 5, 7, 6, 4, 9])
+        for t in self.tensors:
+            for idx in ids:
+                a = t.data[idx].reshape(-1, 66)
+                a[:] = rng.integers(0, 256, a.shape, dtype="u1")
+                a[:, :2] = [0, 28]
+        rows = rng.standard_normal((4, 2048), dtype="f4")
+        gpu = RoutedGPU(2)
+        self.addCleanup(gpu.close)
+        self.assertRaises(RuntimeError, gpu.finish)
+        for count in (1, 4, 2, 3):
+            x = rows[:count]
+            routes = [(np.roll(ids, j), None) for j in range(count)]
+            gpu.begin(0, x, self.tensors, routes)
+            self.assertRaises(RuntimeError, gpu.begin, 0, x, self.tensors, routes)
+            y = gpu.finish()
+            for j, (selected, _) in enumerate(routes):
+                for k, idx in enumerate(selected):
+                    ref = gated(
+                        lambda op, v, idx=idx: product(
+                            self.tensors[op].data[idx], self.tensors[op].tensor_type, v
+                        ),
+                        x[j],
+                    )
+                    self.assertLess(
+                        np.linalg.norm(ref - y[8 * j + k]) / np.linalg.norm(ref), 1e-5
+                    )
+        self.assertRaises(
+            ValueError, gpu.begin, 0, rows[:1], self.tensors, [(ids + 1, None)]
+        )
+        self.assertGreater(gpu.cache.hits, 0)
+
+    def test_failed_shared_path_drains_pending_work(self):
+        from unittest.mock import Mock
+
+        from experts import ExpertCache
+        from moe import Experts
+
+        model = Experts.__new__(Experts)
+        model.cache = ExpertCache(0)
+        model.k = 8
+        model.gpu = Mock()
+        model.shared = {}
+        model.t = {
+            "blk.0.ffn_gate_inp.weight": SimpleNamespace(data=np.eye(8, dtype="f4"))
+        }
+        model.mats = Mock(side_effect=[self.tensors, ValueError("bad shared layer")])
+        with self.assertRaisesRegex(ValueError, "bad shared layer"):
+            model.forward_batch(0, np.ones((1, 8), dtype="f4"))
+        model.gpu.begin.assert_called_once()
+        model.gpu.finish.assert_called_once()
+        self.assertEqual(model.cache.misses, 0)
